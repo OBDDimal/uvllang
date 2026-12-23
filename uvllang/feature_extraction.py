@@ -45,6 +45,8 @@ class BaseFeatureExtractor:
 
     def add_attribute(self, feature_name, attr_name, attr_value):
         """Add an attribute value for a feature."""
+        if str(attr_value).startswith("["):
+            return  # vector attributes are not supported
         if feature_name not in self.feature_attributes:
             self.feature_attributes[feature_name] = {}
         self.feature_attributes[feature_name][attr_name] = attr_value
@@ -138,19 +140,20 @@ class BaseFeatureModelBuilder:
 
         self.feature_stack.append(self.current_feature)
         self.current_feature = feature_name
+        # A group only owns its direct features, not those nested further down.
+        self.group_stack.append(self.current_group)
+        self.current_group = None
 
     def _end_feature(self):
         self.current_feature = self.feature_stack.pop() if self.feature_stack else None
+        self.current_group = self.group_stack.pop() if self.group_stack else None
 
     def _start_group(self, group_type):
         if self.current_feature:
             self.current_group = (group_type, [])
-            self.group_stack.append(self.current_group)
             self.feature_hierarchy[self.current_feature]["groups"].append(
                 self.current_group
             )
 
     def _end_group(self):
-        if self.group_stack:
-            self.group_stack.pop()
-        self.current_group = self.group_stack[-1] if self.group_stack else None
+        self.current_group = None

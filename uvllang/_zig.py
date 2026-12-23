@@ -1,45 +1,30 @@
-"""ctypes bindings for the Zig backend (parser/src/capi.zig).
+"""ctypes bindings for the Zig library (parser/src/capi.zig).
 
-Entry points:
-  - `parse_source_to_cnf`: full pipeline (lex/parse/build/CNF) on raw UVL
-    source text, used when Python doesn't parse the file at all.
-  - `parse_source_full`: a second, independent lex/parse pass that extracts
-    everything Lark/ANTLR's extractor + hierarchy builder do (features,
-    types, hierarchy, attributes, raw constraint text) but no CNF -- backs
-    UVL's non-CNF properties on backend="zig", called lazily.
-  - `hierarchy_to_cnf`: only the CNF-generation step, for a hierarchy and
-    constraint list already extracted by Python (ANTLR or Lark). Also
-    takes `conversion`/`cardinality_groups`, mirroring
-    `parse_source_to_cnf`'s `conversion` flag.
-  - `is_non_boolean_threatening`: given a `non_boolean` dict, whether
-    UVL(drop_non_boolean=False) should raise -- the single source of
-    truth for this is capi.zig's NonBooleanCounts.isThreatening.
-  - `dimacs_to_uvl`: CNF -> UVL recovery (any2uvl).
+  - `parse_source_to_cnf`: UVL source to DIMACS.
+  - `parse_source_full`: the features, types, hierarchy, attributes and
+    constraint texts of a model, without CNF.
+  - `hierarchy_to_cnf`: CNF generation for a hierarchy and constraints that
+    Python (ANTLR or Lark) already extracted.
+  - `is_non_boolean_threatening`: whether `UVL(drop_non_boolean=False)` should
+    raise for a `non_boolean` dict.
+  - `dimacs_to_uvl`, `smt_to_uvl`, `featureide_to_uvl`, `sxfm_to_uvl`: the
+    `any2uvl` conversions.
+  - `source_to_smt`, `uvl_to_featureide`, `uvl_to_sxfm`: the other writers.
 
-`hierarchy_to_cnf` and `parse_source_to_cnf` both return `(non_boolean,
-raw_dimacs)` -- `raw_dimacs` is zig's own DIMACS bytes verbatim
-(writeDimacs, parser/src/cnf/cnf.zig); this module does not parse DIMACS
-itself, `UVL.to_cnf`/`UVL.to_dimacs` hand the bytes straight to
-`pysat.formula.CNF`. `parse_source_full` returns a dict, see its
-docstring. `dimacs_to_uvl` returns the recovered UVL text.
+`hierarchy_to_cnf` and `parse_source_to_cnf` return `(non_boolean, raw_dimacs)`
+where `raw_dimacs` is the DIMACS text as the library wrote it.
 """
 
+import contextlib
 import ctypes
 import os
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _LIB_NAMES = ("libuvlparser.so", "libuvlparser.dylib", "uvlparser.dll")
-# Searched in order: parser/zig-out/lib first -- a dev checkout (an
-# editable install, or just running from the repo) has this from running
-# `zig build` directly in parser/, and it must win over the second path
-# even if that happens to exist too (running setup.py's build hook, e.g.
-# via `python -m build` or scripts/release.sh, directly in this checkout
-# leaves a real file there as a side effect -- see _bundle_lib() -- which
-# would otherwise shadow a dev's own native build with a stale, possibly
-# wasm-flavored one). A real (non-editable) install has no parser/
-# directory at all, so it always falls through to the second path, where
-# setup.py's _bundle_lib() placed the library before packaging and
-# package_data (pyproject.toml) shipped it in the wheel.
+# Searched in order. A development checkout has parser/zig-out/lib, and it
+# must win over the bundled copy, which running setup.py's build hook in the
+# checkout leaves behind (possibly built for wasm). An installed package has
+# no parser/ directory and falls through to the copy that setup.py bundled.
 _LIB_DIRS = (
     os.path.join(_ROOT, "parser", "zig-out", "lib"),
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "_zig_libs"),
@@ -79,9 +64,8 @@ class _CCardinalityGroup(ctypes.Structure):
 
 
 class _CNonBooleanCounts(ctypes.Structure):
-    """Mirrors capi.zig's NonBooleanCounts extern struct exactly (field
-    order matters for ctypes layout). Tier 1 fields first, then Tier 2,
-    then Tier 3 -- see README.md#non-boolean-constructs.
+    """Mirrors `NonBooleanCounts` of pipeline.zig, field for field. Tier 1
+    first, then tier 2 and 3 (README.md#non-boolean-constructs).
     """
 
     _fields_ = [
@@ -165,10 +149,17 @@ def _load_lib():
         ctypes.POINTER(ctypes.c_size_t),
     ]
 
+    lib.uvl_set_parse_warnings.restype = None
+    lib.uvl_set_parse_warnings.argtypes = [ctypes.c_uint8]
+
+    lib.uvl_set_limits.restype = None
+    lib.uvl_set_limits.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+
     lib.uvl_source_to_smt.restype = ctypes.c_int32
     lib.uvl_source_to_smt.argtypes = [
         ctypes.c_char_p,
         ctypes.c_size_t,
+        ctypes.c_uint8,
         ctypes.POINTER(ctypes.c_void_p),
         ctypes.POINTER(ctypes.c_size_t),
     ]
@@ -179,15 +170,37 @@ def _load_lib():
         ctypes.c_uint8,
     ]
 
-    lib.uvl_dimacs_to_uvl.restype = ctypes.c_int32
-    lib.uvl_dimacs_to_uvl.argtypes = [
-        ctypes.c_char_p,
-        ctypes.c_size_t,
-        ctypes.c_uint8,
-        ctypes.c_uint8,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_size_t),
-    ]
+    for name in ("uvl_dimacs_to_uvl", "uvl_smt_to_uvl"):
+        fn = getattr(lib, name)
+        fn.restype = ctypes.c_int32
+        fn.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+
+    for name in ("uvl_featureide_to_uvl", "uvl_sxfm_to_uvl"):
+        fn = getattr(lib, name)
+        fn.restype = ctypes.c_int32
+        fn.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+    for name in ("uvl_uvl_to_featureide", "uvl_uvl_to_sxfm"):
+        fn = getattr(lib, name)
+        fn.restype = ctypes.c_int32
+        fn.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_uint8,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
 
     return lib
 
@@ -214,47 +227,57 @@ def _take_buffer(lib, out_ptr, out_len):
         lib.uvl_free_buffer(out_ptr, out_len)
 
 
+@contextlib.contextmanager
+def quiet_parse_warnings():
+    """Silences the warnings about the model itself (vector attributes,
+    imports, ...) that the library prints on stderr while parsing. The first
+    parse of a source reports them, later ones need not.
+    """
+    lib = _get_lib()
+    lib.uvl_set_parse_warnings(0)
+    try:
+        yield
+    finally:
+        lib.uvl_set_parse_warnings(1)
+
+
+def _set_limits(lib, limits):
+    """`limits` is (max_clauses, max_instances), 0 for the default. Zig keeps
+    them per thread, so they are set right before each call."""
+    lib.uvl_set_limits(limits[0], limits[1])
+
+
 def parse_source_to_cnf(
-    source: str, simplify: bool = False, no_ssr: bool = False, conversion: bool = False
+    source: str,
+    simplify: bool = False,
+    no_ssr: bool = False,
+    conversion: bool = False,
+    risky: bool = False,
+    limits=(0, 0),
 ):
-    """Full pipeline: UVL source text -> (non_boolean, raw_dimacs).
+    """UVL source text to `(non_boolean, raw_dimacs)`.
 
-    `raw_dimacs` is zig's own DIMACS bytes (writeDimacs, parser/src/cnf/cnf.zig)
-    -- the same bytes `uvl2cnf` writes -- for the caller (uvllang.uvl.UVL)
-    to hand to `pysat.formula.CNF(from_string=...)` directly; this module
-    does not parse DIMACS itself.
+    `raw_dimacs` is the DIMACS text as the library wrote it. `non_boolean`
+    holds the counts of constructs above the Boolean level
+    (README.md#non-boolean-constructs), which the library already warned about
+    on stderr. The caller decides whether to raise.
 
-    `non_boolean` is a dict of counts for constructs above the plain
-    Boolean language level (see README.md#non-boolean-constructs) -- Zig has
-    already printed its own warnings for each of them to stderr by the
-    time this returns; the caller decides whether any of them should also
-    raise.
-
-    `simplify` gates the global subsumption-elimination + self-subsuming
-    resolution clause-set simplification pass (see
-    README.md#cnf-clause-set-simplification) -- off by default, matching
-    the `uvl2cnf` CLI's `--simplify` flag, so this API and the CLI produce
-    the same clause set for the same input unless the caller explicitly
-    opts in. `no_ssr`, when `simplify` is set, skips self-subsuming
-    resolution and keeps plain subsumption elimination only, matching
-    `uvl2cnf --simplify --no-ssr`; ignored when `simplify` is False.
-
-    `conversion` gates the UVLParser-paper conversion strategies for group
-    cardinality and feature-local constraint attributes (see
-    parser/src/cnf/conversion.zig / README.md#non-boolean-constructs) -- off by
-    default, matching the `uvl2cnf` CLI's `--conversion` flag.
+    `simplify` and `no_ssr` are `uvl2cnf --simplify` and `--no-ssr`,
+    `conversion` is `--conversion` and `risky` is `--risky`, all off by
+    default. `limits` as in `_set_limits`.
     """
     lib = _get_lib()
     src_bytes = source.encode("utf-8")
     out_ptr = ctypes.c_void_p()
     out_len = ctypes.c_size_t()
     non_boolean = _CNonBooleanCounts()
+    _set_limits(lib, limits)
     rc = lib.uvl_source_to_cnf(
         src_bytes,
         len(src_bytes),
         1 if simplify else 0,
         1 if no_ssr else 0,
-        1 if conversion else 0,
+        (1 if conversion else 0) | (2 if risky else 0),
         ctypes.byref(out_ptr),
         ctypes.byref(out_len),
         ctypes.byref(non_boolean),
@@ -265,12 +288,9 @@ def parse_source_to_cnf(
 
 
 def is_non_boolean_threatening(non_boolean: dict, conversion: bool = False) -> bool:
-    """True iff `non_boolean` (a dict as returned by parse_source_to_cnf/
-    hierarchy_to_cnf, merged with a caller's own tree-walk counts where
-    applicable) should make to_cnf()/to_dimacs() raise instead of
-    silently continuing. Single source of truth: capi.zig's
-    NonBooleanCounts.isThreatening (parser/src/pipeline.zig), shared with
-    the `uvl2cnf --loud` CLI flag.
+    """Whether `non_boolean` should make to_cnf() and to_dimacs() raise. The
+    decision is `NonBooleanCounts.isThreatening` in pipeline.zig, as for
+    `uvl2cnf --loud`.
     """
     lib = _get_lib()
     counts = _CNonBooleanCounts(**non_boolean)
@@ -370,24 +390,17 @@ def _decode_parse_source_full(data: bytes) -> dict:
 
 
 def parse_source_full(source: str) -> dict:
-    """Second full-pipeline entry point: UVL source text -> everything
-    Lark/ANTLR's extractor + hierarchy builder produce, minus CNF (see
-    `parse_source_to_cnf` for that). Returns:
+    """Parses UVL source into a dict, without producing CNF:
 
-        {"features": [...],                   # document order
-         "root": name-or-None,
-         "feature_types": {name: type_str},
-         "feature_hierarchy": {name: {"parent": name-or-None,
-                                       "children": [(child, "mandatory"/"optional"), ...],
-                                       "groups": [(kind_str, [members]), ...]}},
-         "feature_attributes": {name: {key: value_str}},   # a bare key with no
-                                                            # value (e.g. `abstract`)
-                                                            # is omitted, matching
-                                                            # Lark/ANTLR
-         "boolean_constraints": [text, ...],    # already classified by
-         "arithmetic_constraints": [text, ...]} # constraint.zig itself
-                                                 # (c.node != null), not a
-                                                 # Python-side text guess
+    {"features": [...],                   # document order
+     "root": name-or-None,
+     "feature_types": {name: type_str},
+     "feature_hierarchy": {name: {"parent": name-or-None,
+                                   "children": [(child, "mandatory"/"optional"), ...],
+                                   "groups": [(kind_str, [members]), ...]}},
+     "feature_attributes": {name: {key: value_str}},  # bare keys are omitted
+     "boolean_constraints": [text, ...],
+     "arithmetic_constraints": [text, ...]}  # not Boolean-encodable
     """
     lib = _get_lib()
     src_bytes = source.encode("utf-8")
@@ -397,11 +410,7 @@ def parse_source_full(source: str) -> dict:
         src_bytes, len(src_bytes), ctypes.byref(out_ptr), ctypes.byref(out_len)
     )
     _check(lib, rc)
-    try:
-        data = ctypes.string_at(out_ptr, out_len.value)
-    finally:
-        lib.uvl_free_buffer(out_ptr, out_len)
-    return _decode_parse_source_full(data)
+    return _decode_parse_source_full(_take_buffer(lib, out_ptr, out_len))
 
 
 def write_bytes(data: bytes, filepath) -> None:
@@ -409,24 +418,21 @@ def write_bytes(data: bytes, filepath) -> None:
         f.write(data)
 
 
-def source_to_smt(source: str, filepath=None):
-    """Full pipeline: UVL source text -> SMT-LIB 2, via the native writer
-    (parser/src/smt/writer.zig). Unlike parse_source_to_cnf, not restricted to
-    the plain Boolean language level -- numeric comparisons, aggregates,
-    and typed features are all represented. Backs UVL.to_smt() for
-    backend="zig"; the native uvl2smt binary calls the same Zig code
-    directly, without going through Python at all.
-
-    Returns the text if `filepath` is None; otherwise writes zig's own
-    bytes to `filepath` verbatim (no decode/re-encode round trip) and
-    returns None.
+def source_to_smt(source: str, filepath=None, risky: bool = False, limits=(0, 0)):
+    """UVL source text to SMT-LIB 2. Returns the text, or writes it to
+    `filepath` and returns None. `limits` as in `_set_limits`.
     """
     lib = _get_lib()
     src_bytes = source.encode("utf-8")
     out_ptr = ctypes.c_void_p()
     out_len = ctypes.c_size_t()
+    _set_limits(lib, limits)
     rc = lib.uvl_source_to_smt(
-        src_bytes, len(src_bytes), ctypes.byref(out_ptr), ctypes.byref(out_len)
+        src_bytes,
+        len(src_bytes),
+        1 if risky else 0,
+        ctypes.byref(out_ptr),
+        ctypes.byref(out_len),
     )
     _check(lib, rc)
     raw = _take_buffer(lib, out_ptr, out_len)
@@ -445,38 +451,22 @@ def hierarchy_to_cnf(
     no_ssr: bool = False,
     conversion: bool = False,
     cardinality_groups=None,
+    risky: bool = False,
 ):
-    """Only the CNF-generation step, on an already-parsed hierarchy.
-    Returns (non_boolean, raw_dimacs) -- see parse_source_to_cnf's
-    docstring.
+    """CNF generation for a model that Python already parsed. Returns
+    `(non_boolean, raw_dimacs)` like `parse_source_to_cnf`.
 
-    features: list[str], every feature name (quotes included if quoted).
-    root: str | None, the root feature name.
-    simplify/no_ssr: see parse_source_to_cnf -- off by default, same
-        semantics.
-    feature_hierarchy: dict as produced by BaseFeatureModelBuilder, e.g.
-        {parent: {"children": [(child, "mandatory"/"optional"), ...],
-                  "groups": [("or"/"xor"/..., [member, ...]), ...]}}.
-    constraints: list[str], raw boolean constraint expressions -- each is
-        re-parsed here with the same real syntactic check
-        `parse_source_to_cnf` uses (not a text heuristic), so the returned
-        `non_boolean["attribute_ref_constraints"]`/`["comparison_constraints"]`
-        are accurate even for a constraint that *looks* boolean-shaped but
-        contains a dotted reference with no comparison operator at all
-        (e.g. `A.enabled => B`), which Lark/ANTLR's own text-based
-        classification can't tell apart from a genuinely boolean one.
-        The other five `non_boolean` categories are always 0 here -- this
-        function only ever sees an already-extracted hierarchy/constraint
-        list, never the raw source those depend on; the caller merges in
-        its own tree-walk counts for those.
-    conversion: mirrors parse_source_to_cnf's `conversion` flag -- applies
-        the group-cardinality encoding (parser/src/cnf/conversion.zig) to
-        `cardinality_groups`. Feature-local constraint attributes need no
-        separate parameter: fold their text into `constraints` before
-        calling this, the same as any other constraint.
-    cardinality_groups: list[(parent, min, max_or_None, [member, ...])],
-        as produced by BaseFeatureModelBuilder.cardinality_groups. Ignored
-        unless conversion=True.
+    features: every feature name, quotes included where written.
+    root: the root feature name or None.
+    feature_hierarchy: {parent: {"children": [(child, "mandatory"/"optional")],
+        "groups": [("or"/"xor"/..., [member, ...])]}}.
+    constraints: the constraint texts. Each is parsed again here, so the
+        `attribute_ref_constraints` and `comparison_constraints` counts are
+        exact. The other counts are 0 and are merged in by the caller.
+    conversion: encodes `cardinality_groups`, which needs `risky`. A caller adds feature-local
+        constraint texts to `constraints`.
+    cardinality_groups: [(parent, min, max_or_None, [member, ...])], used only
+        with `conversion`.
     """
     lib = _get_lib()
 
@@ -556,7 +546,7 @@ def hierarchy_to_cnf(
         len(cons_bytes),
         1 if simplify else 0,
         1 if no_ssr else 0,
-        1 if conversion else 0,
+        (1 if conversion else 0) | (2 if risky else 0),
         ctypes.byref(out_ptr),
         ctypes.byref(out_len),
         ctypes.byref(non_boolean),
@@ -566,29 +556,13 @@ def hierarchy_to_cnf(
     return non_boolean.as_dict(), raw_dimacs
 
 
-def dimacs_to_uvl(
-    dimacs_bytes: bytes,
-    optimize: bool = False,
-    by_name: bool = False,
-):
-    """CNF -> UVL recovery (any2uvl). Returns the recovered UVL text.
-
-    There used to be a `verify=True` option here (and on `any2uvl
-    --verify`) that re-parsed the recovered text and compared its CNF
-    against the input as an exact clause set. It's gone: an exact
-    clause-set comparison is the wrong check to begin with -- a
-    logically equivalent (but syntactically different) clause set,
-    e.g. after `optimize=True`'s subsumption cleanup, reports a false
-    FAIL, so it was unreliable by construction. Real recovery-quality
-    checks (SAT-based equivalence via z3/pysat) live in
-    tests/test_recovery_quality.py instead.
-    """
+def _recover_to_uvl(fn, data: bytes, optimize: bool, by_name: bool) -> str:
     lib = _get_lib()
     out_ptr = ctypes.c_void_p()
     out_len = ctypes.c_size_t()
-    rc = lib.uvl_dimacs_to_uvl(
-        dimacs_bytes,
-        len(dimacs_bytes),
+    rc = fn(
+        data,
+        len(data),
         1 if optimize else 0,
         1 if by_name else 0,
         ctypes.byref(out_ptr),
@@ -599,3 +573,71 @@ def dimacs_to_uvl(
         return ctypes.string_at(out_ptr, out_len.value).decode("utf-8")
     finally:
         lib.uvl_free_buffer(out_ptr, out_len)
+
+
+def dimacs_to_uvl(
+    dimacs_bytes: bytes, optimize: bool = False, by_name: bool = False
+) -> str:
+    """Recovers UVL text from DIMACS (`any2uvl`)."""
+    return _recover_to_uvl(
+        _get_lib().uvl_dimacs_to_uvl, dimacs_bytes, optimize, by_name
+    )
+
+
+def smt_to_uvl(smt_bytes: bytes, optimize: bool = False, by_name: bool = False) -> str:
+    """Recovers UVL text from SMT-LIB 2, in the dialect of `uvl2smt`."""
+    return _recover_to_uvl(_get_lib().uvl_smt_to_uvl, smt_bytes, optimize, by_name)
+
+
+def _convert_to_uvl(fn, data: bytes) -> str:
+    lib = _get_lib()
+    out_ptr = ctypes.c_void_p()
+    out_len = ctypes.c_size_t()
+    rc = fn(data, len(data), ctypes.byref(out_ptr), ctypes.byref(out_len))
+    _check(lib, rc)
+    return _take_buffer(lib, out_ptr, out_len).decode("utf-8")
+
+
+def featureide_to_uvl(xml_bytes: bytes) -> str:
+    """Converts FeatureIDE XML to UVL text."""
+    return _convert_to_uvl(_get_lib().uvl_featureide_to_uvl, xml_bytes)
+
+
+def sxfm_to_uvl(sxfm_bytes: bytes) -> str:
+    """Converts SXFM (S.P.L.O.T.) to UVL text."""
+    return _convert_to_uvl(_get_lib().uvl_sxfm_to_uvl, sxfm_bytes)
+
+
+def _write_legacy(fn, uvl_text: str, flags: int, limits=(0, 0)) -> str:
+    lib = _get_lib()
+    _set_limits(lib, limits)
+    data = uvl_text.encode("utf-8")
+    out_ptr = ctypes.c_void_p()
+    out_len = ctypes.c_size_t()
+    rc = fn(data, len(data), flags, ctypes.byref(out_ptr), ctypes.byref(out_len))
+    _check(lib, rc)
+    return _take_buffer(lib, out_ptr, out_len).decode("utf-8")
+
+
+def uvl_to_featureide(
+    uvl_text: str, conversion: bool = False, risky: bool = False, limits=(0, 0)
+) -> str:
+    """UVL to FeatureIDE XML, see `UVL.to_featureide`."""
+    return _write_legacy(
+        _get_lib().uvl_uvl_to_featureide,
+        uvl_text,
+        (1 if conversion else 0) | (2 if risky else 0),
+        limits,
+    )
+
+
+def uvl_to_sxfm(
+    uvl_text: str, conversion: bool = False, risky: bool = False, limits=(0, 0)
+) -> str:
+    """UVL to SXFM, see `UVL.to_sxfm`."""
+    return _write_legacy(
+        _get_lib().uvl_uvl_to_sxfm,
+        uvl_text,
+        (1 if conversion else 0) | (2 if risky else 0),
+        limits,
+    )

@@ -12,6 +12,13 @@
 
 const std = @import("std");
 
+/// The release version. A test checks it against pyproject.toml.
+pub const version = "0.5.0";
+
+pub fn printVersion(name: []const u8) void {
+    std.debug.print("{s} {s}\n", .{ name, version });
+}
+
 pub const Style = struct {
     color: bool,
 
@@ -53,6 +60,21 @@ pub const Style = struct {
     /// Yellow "Warning:" -- something was silently dropped/ignored/degraded.
     pub fn warn(self: Style, comptime fmt: []const u8, args: anytype) void {
         self.tagged("33", "Warning:", fmt, args);
+    }
+
+    /// The positive whole number a limit flag was given, or null after
+    /// saying why not.
+    pub fn count(self: Style, name: []const u8, value: ?[]const u8) ?usize {
+        const text = value orelse {
+            self.err("{s} needs a number", .{name});
+            return null;
+        };
+        const n = std.fmt.parseInt(usize, text, 10) catch 0;
+        if (n == 0) {
+            self.err("{s} needs a positive whole number, not '{s}'", .{ name, text });
+            return null;
+        }
+        return n;
     }
 
     /// Red "error:" -- the command is about to fail.

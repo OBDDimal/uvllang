@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# Builds everything `twine upload` needs: the sdist, the native wheel, and
-# a Pyodide/wasm32 wheel -- all left in dist/, validated with `twine
-# check`. Aborts up front, before building anything, if a required tool
-# for the Pyodide step is missing -- a silently incomplete dist/ (e.g. no
-# wasm wheel, with no indication why) is worse than a loud failure. Pass
-# --skip-pyodide to opt out of that step on purpose.
+# Builds what `twine upload` needs: the sdist, the native wheel and a
+# Pyodide wheel, left in dist/ and checked with `twine check`. It aborts
+# before building if a tool for the Pyodide step is missing, so that dist/
+# is never silently incomplete. Pass --skip-pyodide to leave that step out.
 #
 # The native wheel is tagged manylinux2014 directly by setup.py's
 # bdist_wheel (the Zig artifacts are fully statically linked -- no
@@ -27,10 +25,11 @@ for arg in "$@"; do
     esac
 done
 
-# `pyodide build` manages its own Emscripten (via its xbuildenv, see
-# below) independently of whatever's on PATH -- it does NOT use a system
-# emcc/em-config, so there's nothing to detect or fall back to here
-# beyond the `pyodide` CLI itself being installed.
+# pyodide-build ships its own correctly-pinned Emscripten in its
+# xbuildenv but does NOT put it on PATH -- `pyodide build` just checks
+# whatever `emcc` PATH resolves to and aborts on a version mismatch. The
+# build step below prepends the xbuildenv's emscripten dir so a system
+# emcc (very likely a different version) doesn't win.
 if [ "$skip_pyodide" = 0 ] && ! command -v pyodide >/dev/null 2>&1; then
     cat <<'EOF' >&2
 error: pyodide-build not found -- can't produce the Pyodide wheel.
@@ -61,7 +60,12 @@ python3 -m build
 
 if [ "$skip_pyodide" = 0 ]; then
     echo "==> Pyodide/wasm32 wheel (pyodide build)"
-    pyodide build
+    emscripten_dir=$(pyodide config get emscripten_dir)
+    if [ -z "$emscripten_dir" ] || [ ! -x "$emscripten_dir/emcc" ]; then
+        echo "error: emscripten xbuildenv not installed -- run: pyodide xbuildenv install-emscripten" >&2
+        exit 1
+    fi
+    PATH="$emscripten_dir:$PATH" pyodide build
 
     # `pyodide build` runs `zig build -Dpyodide=true` directly in parser/,
     # which overwrites parser/zig-out/lib/libuvlparser.so with the wasm

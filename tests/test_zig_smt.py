@@ -18,22 +18,9 @@ import subprocess
 import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PARSER_DIR = os.path.join(ROOT, "parser")
-ZIG_BIN = os.path.join(PARSER_DIR, "zig-out", "bin", "uvl2smt")
 EXAMPLES = os.path.join(ROOT, "examples")
 
 EXAMPLE_UVL_FILES = sorted(glob.glob(os.path.join(EXAMPLES, "*.uvl")))
-
-
-@pytest.fixture(scope="session")
-def uvl2smt_bin():
-    if shutil.which("zig") is None:
-        pytest.skip("zig toolchain not available")
-    subprocess.run(
-        ["zig", "build"], cwd=PARSER_DIR, check=True, capture_output=True, text=True
-    )
-    assert os.path.exists(ZIG_BIN), "uvl2smt binary was not produced by `zig build`"
-    return ZIG_BIN
 
 
 @pytest.fixture(scope="session")
@@ -46,7 +33,7 @@ def z3_bin():
 
 def _run_uvl2smt(uvl2smt_bin, uvl_path, out_path):
     result = subprocess.run(
-        [uvl2smt_bin, uvl_path, out_path], capture_output=True, text=True
+        [uvl2smt_bin, uvl_path, out_path, "--risky"], capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
     assert os.path.exists(out_path)
@@ -68,17 +55,15 @@ def test_smt_output_is_accepted_by_z3(uvl2smt_bin, z3_bin, uvl_path, tmp_path):
     )
     for line in result.stdout.splitlines():
         assert not line.strip().startswith("(error"), result.stdout
-    assert result.stdout.strip().startswith("sat"), (
-        f"expected sat, got: {result.stdout!r} stderr: {result.stderr!r}"
-    )
+    assert result.stdout.strip().startswith(
+        "sat"
+    ), f"expected sat, got: {result.stdout!r} stderr: {result.stderr!r}"
 
 
 def test_smt_output_matches_python_bindings(uvl2smt_bin, tmp_path):
     z3 = pytest.importorskip("z3")
     out_path = str(tmp_path / "model.smt2")
-    _run_uvl2smt(
-        uvl2smt_bin, os.path.join(EXAMPLES, "berkeleydb.uvl"), out_path
-    )
+    _run_uvl2smt(uvl2smt_bin, os.path.join(EXAMPLES, "berkeleydb.uvl"), out_path)
     with open(out_path) as f:
         smt_text = f.read()
 
@@ -93,9 +78,7 @@ def test_quoted_feature_names_round_trip_through_z3(uvl2smt_bin, tmp_path):
     intact."""
     z3 = pytest.importorskip("z3")
     uvl_path = tmp_path / "model.uvl"
-    uvl_path.write_text(
-        'features\n    "My Root"\n        optional\n            A\n'
-    )
+    uvl_path.write_text('features\n    "My Root"\n        optional\n            A\n')
     out_path = str(tmp_path / "model.smt2")
     _run_uvl2smt(uvl2smt_bin, str(uvl_path), out_path)
     with open(out_path) as f:
@@ -147,19 +130,6 @@ def test_default_output_path(uvl2smt_bin, tmp_path):
 # ---------------------------------------------------------------------------
 # any2uvl's .smt2 input support (parser/src/smt/reader.zig, parser/src/any2uvl.zig)
 # ---------------------------------------------------------------------------
-
-ANY2UVL_BIN = os.path.join(PARSER_DIR, "zig-out", "bin", "any2uvl")
-
-
-@pytest.fixture(scope="session")
-def any2uvl_bin():
-    if shutil.which("zig") is None:
-        pytest.skip("zig toolchain not available")
-    subprocess.run(
-        ["zig", "build"], cwd=PARSER_DIR, check=True, capture_output=True, text=True
-    )
-    assert os.path.exists(ANY2UVL_BIN), "any2uvl binary was not produced by `zig build`"
-    return ANY2UVL_BIN
 
 
 def _norm(name):
@@ -277,4 +247,3 @@ def test_any2uvl_preserves_arithmetic_constraints_as_residual_text(
     assert "constraints" in recovered_text
     # At least one attribute-value-binding assert must have round-tripped.
     assert ".Price" in recovered_text or ".Fun" in recovered_text
-

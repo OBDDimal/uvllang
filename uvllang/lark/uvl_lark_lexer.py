@@ -29,6 +29,7 @@ terminal is written non-greedy (`.*?`). Indentation uses the same
 tab-stop-8 rule as ANTLR's `getIndentationCount`, not a flat tab=4.
 """
 
+
 def _indent_width(spaces: str) -> int:
     """Tab-stop-8, matching uvl_custom_lexer.py's getIndentationCount."""
     count = 0
@@ -87,7 +88,9 @@ class UVLIndentationLexer:
             # one bug for a silent behavioral mismatch between the two
             # backends, which is worse.
             last_close = text.rfind("*/", i + 2)
-            return last_close + 2 if last_close != -1 else n  # unterminated: consume to EOF
+            return (
+                last_close + 2 if last_close != -1 else n
+            )  # unterminated: consume to EOF
 
         while i < n:
             c = text[i]

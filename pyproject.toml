@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uvllang"
-version = "0.4.0"
+version = "0.5.0"
 description = "Parser for the Universal Variability Language (UVL) with conversion support to CNF/SMT"
 readme = "README.md"
 license = "LGPL-3.0-or-later"
@@ -46,8 +46,8 @@ dev = [
     "uvllang[lark,antlr]",
 ]
 
-# uvl2cnf/uvl2uvl/uvl2smt/any2uvl are NOT Python entry points: they're the
-# native binaries at parser/zig-out/bin/{uvl2cnf,uvl2uvl,uvl2smt,any2uvl}
+# uvl2cnf/uvl2uvl/uvl2smt/any2uvl/uvl2old are NOT Python entry points: they're the
+# native binaries at parser/zig-out/bin/{uvl2cnf,uvl2uvl,uvl2smt,any2uvl,uvl2old}
 # (built by `zig build` in parser/), installed onto PATH (e.g. into
 # .venv/bin/) via setup.py's scripts=, not generated as entry-point
 # wrapper scripts by setuptools.

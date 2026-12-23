@@ -10,7 +10,6 @@ disagree about what the feature model means.
 
 import glob
 import os
-import shutil
 import subprocess
 
 import pytest
@@ -19,33 +18,11 @@ from pysat.formula import CNF
 from uvllang import UVL, _zig
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PARSER_DIR = os.path.join(ROOT, "parser")
-ZIG_BIN = os.path.join(PARSER_DIR, "zig-out", "bin", "uvl2cnf")
 
 
 @pytest.fixture(scope="session")
-def zig_parser():
-    """Builds parser/ and returns the path to the uvl2cnf binary. Skips
-    dependent tests if the zig toolchain isn't available.
-
-    Deliberately doesn't pass -Doptimize: this binary is also the one a
-    dev checkout symlinks onto PATH as the real `uvl2cnf` command (see
-    README.md#installation), so overriding its optimize mode here would
-    silently leave that command in whatever mode this fixture last used,
-    every time the test suite runs. `zig build`'s own default
-    (ReleaseFast, set in build.zig) is what should ship either way.
-    """
-    if shutil.which("zig") is None:
-        pytest.skip("zig toolchain not available")
-    subprocess.run(
-        ["zig", "build"],
-        cwd=PARSER_DIR,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert os.path.exists(ZIG_BIN), "uvl2cnf binary was not produced by `zig build`"
-    return ZIG_BIN
+def zig_parser(uvl2cnf_bin):
+    return uvl2cnf_bin
 
 
 def _read_dimacs(path):
@@ -98,7 +75,7 @@ def _python_dimacs(uvl_path, out_path):
     model = UVL(
         from_file=uvl_path, backend="lark", drop_non_boolean=True, simplify=True
     )
-    model.to_cnf(verbose_info=False).to_file(out_path)
+    model.to_cnf().to_file(out_path)
 
 
 def _assert_equivalent(zig_out, py_out):
@@ -362,9 +339,11 @@ def test_to_smt_is_identical_across_backends(uvl_path):
     detailed coverage).
     """
     z3 = pytest.importorskip("z3")
-    zig_model = UVL(from_file=uvl_path, backend="zig", drop_non_boolean=True)
-    antlr_model = UVL(from_file=uvl_path, backend="antlr")
-    lark_model = UVL(from_file=uvl_path, backend="lark")
+    zig_model = UVL(
+        from_file=uvl_path, backend="zig", drop_non_boolean=True, risky=True
+    )
+    antlr_model = UVL(from_file=uvl_path, backend="antlr", risky=True)
+    lark_model = UVL(from_file=uvl_path, backend="lark", risky=True)
 
     zig_smt = zig_model.to_smt()
     assert zig_smt == antlr_model.to_smt() == lark_model.to_smt()
@@ -417,6 +396,7 @@ def test_loud_with_conversion_succeeds_on_group_cardinality(zig_parser, tmp_path
             zig_parser,
             "--loud",
             "--conversion",
+            "--risky",
             str(uvl_path),
             str(tmp_path / "out.dimacs"),
         ],
@@ -488,3 +468,72 @@ def test_is_non_boolean_threatening_matches_uvl_drop_non_boolean():
 
     tier3_only = {**threatening, "cardinality_groups": 0, "typed_features": 1}
     assert not _zig.is_non_boolean_threatening(tier3_only, conversion=False)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "features\n    Root\n  bad\n",
+        "features\n    Root\nconstrains\n    Root\n",
+        "features\n    Root\nconstraints\n    Root\nfeatures\n    Other\n",
+    ],
+)
+def test_text_after_the_model_is_an_error(source):
+    """A bad indent or a misspelled section must not silently drop the rest."""
+    with pytest.raises(ValueError, match="UnexpectedToken"):
+        UVL(from_str=source)
+
+
+def test_syntax_errors_name_the_line(native_bin, tmp_path):
+    path = tmp_path / "bad.uvl"
+    path.write_text("features\n    Root\n\n  bad\n")
+    result = subprocess.run(
+        [native_bin("uvl2cnf"), str(path), str(tmp_path / "o.dimacs")],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "near line 4" in result.stderr
+    with pytest.raises(ValueError, match="near line 4"):
+        UVL(from_str=path.read_text())
+    path.write_text('features\n    Root\n        "open\n')
+    with pytest.raises(ValueError, match="UnterminatedString near line 3"):
+        UVL(from_str=path.read_text())
+
+
+@pytest.mark.parametrize(
+    "tool", ["uvl2cnf", "uvl2smt", "uvl2uvl", "uvl2old", "any2uvl"]
+)
+def test_version_matches_the_release(native_bin, tool):
+    import re
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "pyproject.toml")) as f:
+        version = re.search(r'^version = "([^"]+)"', f.read(), re.MULTILINE).group(1)
+    with open(os.path.join(root, "parser", "build.zig.zon")) as f:
+        assert re.search(rf'\.version = "{re.escape(version)}"', f.read())
+    result = subprocess.run(
+        [native_bin(tool), "--version"], capture_output=True, text=True
+    )
+    assert result.stderr.strip() == f"{tool} {version}"
+
+
+def test_a_lex_error_does_not_show_an_earlier_problem():
+    with pytest.raises(ValueError):
+        UVL(from_str="features\n    R\nconstraints\n    R => Nope\n")
+    with pytest.raises(ValueError) as error:
+        _zig.parse_source_full('features\n    R "open\n')
+    assert "UnterminatedString" in str(error.value)
+    assert "Nope" not in str(error.value)
+
+
+def test_a_byte_order_mark_is_ignored(tmp_path):
+    uvl = tmp_path / "bom.uvl"
+    uvl.write_bytes(b"\xef\xbb\xbffeatures\n    R\n")
+    assert UVL(from_file=str(uvl)).features == ["R"]
+    xml = tmp_path / "bom.xml"
+    xml.write_bytes(
+        b'\xef\xbb\xbf<?xml version="1.0"?><featureModel><struct>'
+        b'<feature mandatory="true" name="R"/></struct></featureModel>'
+    )
+    assert UVL(from_file=str(xml)).features == ["R"]

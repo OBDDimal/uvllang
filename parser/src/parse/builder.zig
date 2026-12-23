@@ -18,12 +18,7 @@ pub const GroupEntry = struct {
 
 pub const AttributeEntry = struct {
     key: []const u8,
-    /// Raw source-text span of the value. A bare key with no value (e.g.
-    /// `abstract`) is never turned into an AttributeEntry at all -- see
-    /// parser.zig's parseAttribute -- matching LarkFeatureExtractor/
-    /// AntlrFeatureExtractor, which don't record those either. Values are
-    /// stored as raw token/getText() text rather than typed Python values,
-    /// also matching those two.
+    /// The value as written. A bare key such as `abstract` has no entry.
     value: []const u8,
 };
 
@@ -31,21 +26,16 @@ pub const AttributeEntry = struct {
 /// `max = null` means unbounded (`*`).
 pub const CardinalityRange = struct { min: u32, max: ?u32 };
 
-/// One `[min..max]` group, captured as a side-channel alongside the
-/// group's members being recorded as plain optional children (unchanged
-/// from before -- see the doc comment on `Builder` below). Only consumed
-/// by `--conversion`/`conversion=True`; parsed unconditionally since
-/// walking the member list costs nothing extra here.
+/// One `[min..max]` group. Its members are also plain optional children, so
+/// the bound only takes effect through `--conversion`.
 pub const CardinalityGroup = struct {
     parent: []const u8,
     members: std.ArrayList([]const u8) = .empty,
     range: CardinalityRange,
 };
 
-/// One feature-local `constraint <expr>` / one item of `constraints
-/// [<expr>, ...]`, parsed into a constraint AST. Only merged into the
-/// CNF's constraint set by `--conversion`/`conversion=True`; always
-/// populated at parse time regardless, same as `cardinality_groups`.
+/// One feature-local `constraint <expr>` or one item of `constraints [...]`.
+/// Only `--conversion` adds it to the constraints.
 pub const FeatureLocalConstraint = struct {
     feature: []const u8,
     node: ?*constraint.Node,
@@ -57,21 +47,89 @@ pub const FeatureLocalConstraint = struct {
     saw_bool_op: bool,
 };
 
+/// How much a conversion that can blow up may produce. Set per thread by the
+/// tools (`--max-clauses`, `--max-instances`, which need `--risky`); zero
+/// means the default.
+pub const Limits = struct {
+    /// Clauses for one group or one constraint.
+    max_clauses: usize = 100_000,
+    /// Features in a model once feature cardinality is expanded.
+    max_instances: usize = 10_000,
+
+    /// Partial selections explored for one `sum`/`avg`.
+    pub fn states(l: Limits) usize {
+        return 2 * l.max_clauses;
+    }
+    /// Literals over all clauses of one constraint.
+    pub fn literals(l: Limits) usize {
+        return 50 * l.max_clauses;
+    }
+    /// Copies of constraints made for clones.
+    pub fn copies(l: Limits) usize {
+        return 10 * l.max_instances;
+    }
+};
+
+pub threadlocal var limits: Limits = .{};
+
+pub fn setLimits(max_clauses: usize, max_instances: usize) void {
+    limits = .{};
+    if (max_clauses > 0) limits.max_clauses = max_clauses;
+    if (max_instances > 0) limits.max_instances = max_instances;
+}
+
 pub const HInfo = struct {
     children: std.ArrayList(ChildEdge) = .empty,
     groups: std.ArrayList(*GroupEntry) = .empty,
     parent: ?[]const u8 = null,
-    /// Raw keyword text ("String"/"Boolean"/"Integer"/"Real"), matching
-    /// UVL.feature_types's values in the Python implementation.
+    /// `cardinality [m..n]` on the feature itself (clone multiplicity).
+    cardinality: ?CardinalityRange = null,
+    /// The type keyword as written (`String`, `Boolean`, `Integer`, `Real`).
     feature_type: ?[]const u8 = null,
     attributes: std.ArrayList(AttributeEntry) = .empty,
+    /// `{abstract}` or `{abstract true}`, kept apart from `attributes`.
+    is_abstract: bool = false,
 };
 
-/// Tracks current_feature/current_group state while the parser walks the
-/// features section, building the same hierarchy shape
-/// UVL.builder().feature_hierarchy produces in the Python implementation.
-/// Cardinality groups never call startGroup/endGroup, so their members
-/// become plain optional children with no group clause.
+fn attributeValue(b: *const Builder, feature: []const u8, key: []const u8) ?[]const u8 {
+    const info = b.hierarchy.get(feature) orelse return null;
+    for (info.attributes.items) |a| {
+        if (std.mem.eql(u8, a.key, key)) return a.value;
+    }
+    return null;
+}
+
+fn isNumber(value: []const u8) bool {
+    if (value.len == 0) return false;
+    _ = std.fmt.parseFloat(f64, value) catch return false;
+    return true;
+}
+
+fn collectCarriers(alloc: Allocator, b: *const Builder, feature: []const u8, key: []const u8, out: *std.ArrayList([]const u8)) !void {
+    if (attributeValue(b, feature, key)) |v| {
+        if (isNumber(v)) try out.append(alloc, feature);
+    }
+    const info = b.hierarchy.get(feature) orelse return;
+    for (info.children.items) |edge| try collectCarriers(alloc, b, edge.name, key, out);
+}
+
+/// The features `sum`/`avg` range over: those declaring `agg.arg` with a
+/// numeric value, restricted to `agg.scope` and its descendants if given.
+pub fn aggregateCarriers(alloc: Allocator, b: *const Builder, agg: constraint.Aggregate) ![]const []const u8 {
+    var out = std.ArrayList([]const u8).empty;
+    if (agg.scope) |s| {
+        try collectCarriers(alloc, b, s, agg.arg, &out);
+    } else for (b.ordered_features.items) |f| {
+        if (attributeValue(b, f, agg.arg)) |v| {
+            if (isNumber(v)) try out.append(alloc, f);
+        }
+    }
+    return out.items;
+}
+
+/// Collects the feature hierarchy while the parser walks the features
+/// section. Cardinality groups do not open a group here, their members are
+/// plain optional children.
 pub const Builder = struct {
     alloc: Allocator,
     root: ?[]const u8 = null,
@@ -80,31 +138,26 @@ pub const Builder = struct {
     current_feature: ?[]const u8 = null,
     feature_stack: std.ArrayList(?[]const u8) = .empty,
     current_group: ?*GroupEntry = null,
-    group_stack: std.ArrayList(*GroupEntry) = .empty,
-    /// Document order, matching Lark/ANTLR's `.features` (a plain list
-    /// built via sequential appends during their tree walk). `features`
-    /// below is unordered (a StringHashMap), kept for the O(1) membership
-    /// checks callers already rely on.
+    /// The enclosing features' `current_group`s. A group only ever owns its
+    /// direct features, never those nested further down.
+    group_stack: std.ArrayList(?*GroupEntry) = .empty,
+    /// The features in document order. `features` is the unordered set for
+    /// membership checks.
     ordered_features: std.ArrayList([]const u8) = .empty,
 
-    /// Counts of constructs above the plain Boolean language level, all
-    /// silently mishandled today (see README.md#non-boolean-constructs):
-    /// Tier 1 (corrupts CNF correctness or loses a real constraint) --
-    /// `cardinality_group_count`, `constraint_attribute_count`,
-    /// `cardinality_feature_count`; Tier 3 (decorative metadata) --
-    /// `typed_feature_count`, `attributed_feature_count`. Tier 2
-    /// (attribute-reference/comparison constraints) is counted per-constraint
-    /// in capi.zig/uvl2cnf.zig instead, not here.
+    /// Counts of constructs above the Boolean language level, grouped into
+    /// the tiers of README.md#non-boolean-constructs. Tier 1 is
+    /// `cardinality_group_count`, `constraint_attribute_count` and
+    /// `cardinality_feature_count`, tier 3 is `typed_feature_count` and
+    /// `attributed_feature_count`. Tier 2 (comparison constraints) is counted
+    /// where the constraints are converted.
     cardinality_group_count: usize = 0,
     constraint_attribute_count: usize = 0,
     cardinality_feature_count: usize = 0,
     typed_feature_count: usize = 0,
     attributed_feature_count: usize = 0,
 
-    /// Side-channels for `--conversion`/`conversion=True` (see
-    /// `CardinalityGroup`/`FeatureLocalConstraint` above) -- always
-    /// populated at parse time; only acted on when conversion is
-    /// requested at CNF-generation time.
+    /// Filled while parsing, used only by `--conversion`.
     cardinality_groups: std.ArrayList(CardinalityGroup) = .empty,
     feature_local_constraints: std.ArrayList(FeatureLocalConstraint) = .empty,
 
@@ -139,11 +192,17 @@ pub const Builder = struct {
 
         try b.feature_stack.append(b.alloc, b.current_feature);
         b.current_feature = name;
+        try b.group_stack.append(b.alloc, b.current_group);
+        b.current_group = null;
     }
 
     pub fn setFeatureType(b: *Builder, name: []const u8, type_text: []const u8) void {
         const info = b.hierarchy.getPtr(name) orelse return;
         info.feature_type = type_text;
+    }
+
+    pub fn markAbstract(b: *Builder, name: []const u8) void {
+        if (b.hierarchy.getPtr(name)) |info| info.is_abstract = true;
     }
 
     pub fn addAttribute(b: *Builder, name: []const u8, key: []const u8, value: []const u8) !void {
@@ -157,21 +216,20 @@ pub const Builder = struct {
         } else {
             b.current_feature = null;
         }
+        b.current_group = b.group_stack.pop() orelse null;
     }
 
     pub fn startGroup(b: *Builder, kind: GroupKind) !void {
         const cf = b.current_feature orelse return;
         const g = try b.alloc.create(GroupEntry);
         g.* = .{ .kind = kind };
-        try b.group_stack.append(b.alloc, g);
         b.current_group = g;
         const info = b.hierarchy.getPtr(cf).?;
         try info.groups.append(b.alloc, g);
     }
 
     pub fn endGroup(b: *Builder) void {
-        _ = b.group_stack.pop();
-        b.current_group = if (b.group_stack.items.len > 0) b.group_stack.items[b.group_stack.items.len - 1] else null;
+        b.current_group = null;
     }
 };
 

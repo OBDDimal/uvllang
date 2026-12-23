@@ -4,12 +4,10 @@ const tok = @import("token");
 const Token = tok.Token;
 const Kind = tok.Kind;
 
-/// Boolean-constraint AST. `nnf`/`distribute`/`extractClauses` below
-/// convert it to CNF via negation normal form and distribution of `or`
-/// over `and`. `invalid` stands in for anything the CNF pipeline can't
-/// encode (a comparison, or a plain arithmetic atom) -- reaching it during
-/// clause generation is a bug, since such constraints are filtered out
-/// earlier by checking `saw_comparison`.
+/// Boolean-constraint AST, converted to CNF through negation normal form and
+/// distribution of `or` over `and`. `invalid` stands for what CNF cannot
+/// encode and never reaches clause generation, as `saw_comparison` filters
+/// such constraints out first.
 pub const Node = union(enum) {
     lit: []const u8,
     not: *Node,
@@ -17,13 +15,8 @@ pub const Node = union(enum) {
     or_: [2]*Node,
     implies: [2]*Node,
     equiv: [2]*Node,
-    /// A numeric/string comparison or a bare non-reference arithmetic atom
-    /// (e.g. `sum(Power)` alone, with no comparison operator) -- an atom
-    /// that isn't Boolean-encodable. `generateClauses` never sees one of
-    /// these in practice: `parseConstraint` nulls out `.node` (though not
-    /// `.full`, see `ConstraintParse`) whenever `saw_comparison` is set,
-    /// which is always set alongside every `.cmp` node this parser ever
-    /// produces.
+    /// A comparison, or a bare arithmetic term. `parseConstraint` clears `.node`
+    /// (but not `.full`) for every constraint that has one.
     cmp: *Cmp,
     invalid: void,
 };
@@ -38,27 +31,17 @@ pub const Cmp = struct {
 
 pub const AggFunc = enum { sum, avg, len, floor, ceil };
 
-/// `sum`/`avg`/`floor`/`ceil` accept either a bare attribute-name
-/// reference (`sum(Power)`, `scope = null`) or a feature-scoped one
-/// (`sum(SomeFeature, Power)`, aggregating only over `SomeFeature` and its
-/// descendants -- `scope = "SomeFeature"`), per the grammar's optional
-/// leading `(reference COMMA)?`. `len` is always the 1-arg form in
-/// practice (a string feature/attribute reference), but is parsed the
-/// same way -- the grammar doesn't distinguish arity by function name and
-/// neither does this parser.
+/// A bare attribute name (`sum(Power)`, `scope = null`) or one scoped to a
+/// feature and its descendants (`sum(Power, SomeFeature)`). `len` is parsed
+/// the same way, the grammar does not distinguish arity by function.
 pub const Aggregate = struct {
     func: AggFunc,
     scope: ?[]const u8,
     arg: []const u8,
 };
 
-/// Arithmetic-level expression tree. `num`/`str` keep the raw source text
-/// of the literal (matching `AttributeEntry.value`'s convention elsewhere
-/// in this codebase) rather than a typed/parsed value -- avoids float
-/// round-tripping issues and keeps quote style intact for `str`. `ref` is
-/// a feature or `feature.attribute` reference name (dotted iff it
-/// contains a literal `.`, since `parseReference` is the only producer of
-/// dotted names and always builds them by concatenating with `"."`).
+/// Arithmetic expression tree. `num` and `str` keep the literal as written.
+/// `ref` is a feature name or a dotted `feature.attribute` name.
 pub const ArithNode = union(enum) {
     num: []const u8,
     str: []const u8,
@@ -208,12 +191,11 @@ fn parseAggregateArgs(c: *ParseCtx, func: AggFunc) ParseError!*ArithNode {
     try c.expect(.lparen);
     const first = try parseReference(c);
     var scope: ?[]const u8 = null;
-    var arg = first.name;
+    const arg = first.name;
     if (c.check(.comma)) {
         _ = c.advance();
-        const second = try parseReference(c);
-        scope = first.name;
-        arg = second.name;
+        // `sum(Attribute, Feature)`, the reference parser's order.
+        scope = (try parseReference(c)).name;
     }
     try c.expect(.rparen);
     const n = try c.alloc.create(ArithNode);
@@ -276,8 +258,20 @@ fn parseCompExpr(c: *ParseCtx) ParseError!*ArithNode {
     return left;
 }
 
+/// Whether the parenthesis at the current position starts the left side of
+/// a comparison, as in `(A.x + B.x) * 2 > 3`.
+fn opensComparison(c: *ParseCtx) ParseError!bool {
+    const start = c.pos;
+    defer c.pos = start;
+    _ = parseCompExpr(c) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    return isComparisonOp(c.cur().kind);
+}
+
 fn parseAtom(c: *ParseCtx) ParseError!*Node {
-    if (c.check(.lparen)) {
+    if (c.check(.lparen) and !try opensComparison(c)) {
         _ = c.advance();
         const inner = try parseEquivalence(c);
         try c.expect(.rparen);
@@ -356,14 +350,10 @@ fn parseEquivalence(c: *ParseCtx) ParseError!*Node {
 }
 
 pub const ConstraintParse = struct {
-    /// CNF-usable tree: null whenever the constraint should be dropped
-    /// from the CNF -- either it touches an attribute reference (a dotted
-    /// literal) or a numeric comparison.
+    /// The tree for CNF, null if the constraint has an attribute reference or
+    /// a comparison.
     node: ?*Node,
-    /// The complete tree regardless of `node`/`skip` -- includes `.cmp`
-    /// and arithmetic sub-trees a CNF-only consumer can't use. Always
-    /// non-null; used by the SMT writer/reader (parser/src/smt/writer.zig,
-    /// parser/src/smt/reader.zig), which have no such restriction.
+    /// The whole tree, with comparisons, for the SMT writer and reader.
     full: *Node,
     saw_dot: bool,
     saw_comparison: bool,
@@ -371,10 +361,8 @@ pub const ConstraintParse = struct {
     end_pos: usize,
 };
 
-/// Parses one constraint expression starting at `tokens[start]`, stopping
-/// as soon as the grammar cascade bottoms out (a NEWLINE token never
-/// matches any continuation, so it's fine to hand this the rest of the
-/// token stream rather than a pre-sliced line).
+/// Parses one constraint starting at `tokens[start]` and stops where the
+/// grammar ends, so the rest of the token stream can be passed.
 pub fn parseConstraint(alloc: Allocator, tokens: []const Token, start: usize) ParseError!ConstraintParse {
     var c = ParseCtx{ .alloc = alloc, .tokens = tokens, .pos = start };
     const node = try parseEquivalence(&c);
@@ -422,32 +410,15 @@ fn nnf(alloc: Allocator, n: *Node, negate: bool) ClauseError!*Node {
 
 // ---- Subsumption-pruned CNF construction ----
 //
-// Converts an NNF tree to CNF by combining OR/AND directly into clause
-// lists, pruning subsumed clauses as it goes rather than materializing a
-// full (possibly redundant) cross product first and cleaning up after.
-// A clause A subsumes clause B when every literal of A also appears in B:
-// since A must be satisfied on its own, and B contains everything A does
-// plus more, B is automatically satisfied too and adds no constraint of
-// its own -- dropping it changes nothing about the solution space.
-//
-// This matters because AND already decomposes into one clause per literal
-// before any OR-combination happens, so when a literal is common to many
-// disjuncts (real-world Kconfig-derived constraints are often shaped like
-// a big OR of AND-conjunctions all sharing a handful of enabling literals,
-// e.g. `"MEDIA_SUPPORT"` appearing in nearly every conjunct of a ~20-way
-// OR), some pair of disjuncts combines that literal with itself and
-// produces it as a bare unit clause almost immediately. Once that unit
-// clause is kept, every longer candidate containing the same literal is
-// subsumed by it and gets dropped before it can combine further --
-// collapsing what would otherwise be an exponential cross product. It's
-// still an exact CNF over the same variable set (no Tseitin-style
-// auxiliary variables): subsumption only removes clauses that were
-// already logically implied by another kept clause.
-//
-// This is the only construction path: pruning is a strict improvement
-// (it can only produce the same clause set or a smaller
-// logically-equivalent one, never a larger one), so there's no case
-// where skipping it would be preferable.
+// An NNF tree is converted to CNF by combining `or` and `and` directly into
+// clause lists and dropping every clause that another one subsumes, instead of
+// building the full cross product first. A clause subsumes another if all its
+// literals occur in the other. When a literal is common to many disjuncts, as
+// in Kconfig constraints (a big OR of ANDs sharing a few enabling literals),
+// it soon appears as a unit clause that subsumes every longer candidate
+// containing it, which avoids an exponential cross product. The result is the
+// same CNF over the same variables, without auxiliary ones. Pruning never
+// makes the result larger, so it is always on.
 
 pub const CnfError = ClauseError;
 
@@ -538,27 +509,14 @@ fn occLen(occ: *OccMap, lit: i32) usize {
     return 0;
 }
 
-/// Subsumption-pruned clause accumulator used while distributing one
-/// constraint's own `.and_`/`.or_` NNF node -- bounds the intermediate
-/// clause count during NNF-to-CNF distribution (a plain hash-based
-/// exact-duplicate check would not suffice here: what actually needs
-/// pruning is a longer clause dominated by a shorter, non-identical one
-/// already present, which is the common case when distributing an OR over
-/// an AND -- see README.md#cnf-clause-set-simplification).
+/// Subsumption-pruned clause accumulator for distributing one constraint's
+/// `and`/`or` node. A longer clause that a shorter one subsumes is dropped,
+/// which keeps the clause count down when an OR is distributed over an AND
+/// (see README.md#cnf-clause-set-simplification).
 ///
-/// Below `index_threshold` live entries, `insert` does the same O(kept)
-/// linear scan `addWithSubsumption` always did (cheap in the common case:
-/// most constraints produce only a handful of clauses, and building a
-/// hash-based index has real constant-factor overhead that isn't worth
-/// paying for a handful of comparisons). At and above the threshold, it
-/// switches to an occurrence-indexed scan (`occ: literal -> entry
-/// indices`), so a candidate is only ever compared against entries that
-/// actually share a literal with it, not the whole list -- this is what
-/// large per-constraint distributions (observed dominating total runtime
-/// on linux-2.6.33.3.uvl: ~2.1s of ~2.3s total) need to stay fast. Both
-/// modes produce identical output (the same subset relation, always
-/// checked the same way via `subsumesSig`/`subsumes`) -- the threshold
-/// only affects speed, never which clauses survive.
+/// Below `index_threshold` entries `insert` scans them all. From there on an
+/// occurrence index (literal to entries) limits the comparison to entries that
+/// share a literal. Both modes keep the same clauses.
 const IndexedKept = struct {
     items: std.ArrayList(?[]i32) = .empty,
     sigs: std.ArrayList(u64) = .empty,
@@ -567,11 +525,8 @@ const IndexedKept = struct {
 
     const index_threshold = 32;
 
-    /// Builds the occurrence index from the current (guaranteed
-    /// null-free, since linear mode always compacts via `swapRemove`
-    /// rather than tombstoning) contents of `self.items`, backfilling
-    /// `self.sigs` at the same time -- signatures aren't computed at all
-    /// during linear mode, since plain `subsumes` never needs them.
+    /// Builds the occurrence index and the signatures from `items`, which
+    /// have no gaps in linear mode.
     fn ensureIndex(self: *IndexedKept, alloc: Allocator) !void {
         if (self.occ != null) return;
         self.sigs = std.ArrayList(u64).empty;
@@ -587,13 +542,9 @@ const IndexedKept = struct {
 
     fn insert(self: *IndexedKept, alloc: Allocator, candidate: []i32) !void {
         if (self.occ == null and self.live_count < index_threshold) {
-            // Below index_threshold: plain O(kept) linear scan per
-            // insertion. Compaction is via `swapRemove`, not tombstoning
-            // -- the scanned array never grows beyond the current live
-            // count. Tombstoning here would make this O(all insertions
-            // ever attempted) for a node that does a lot of evicting
-            // (observed: a ~2s run on linux-2.6.33.3.uvl became 3+
-            // minutes).
+            // Evicted entries are removed with `swapRemove`. Leaving gaps would
+            // make every scan cost all insertions so far (seconds became
+            // minutes on linux-2.6.33.3.uvl).
             for (self.items.items) |maybe_k| {
                 if (subsumes(maybe_k.?, candidate)) return; // candidate adds nothing new
             }
@@ -615,17 +566,8 @@ const IndexedKept = struct {
         try self.ensureIndex(alloc);
         const occ = &self.occ.?;
 
-        // "Is candidate subsumed by an existing entry D" (D subset
-        // candidate)? D need not contain candidate's cheapest-to-scan
-        // literal -- it only needs its OWN literals to all be in
-        // candidate -- so every literal of candidate must be checked
-        // (unlike subsumption.zig's global batch pass, an already-settled
-        // entry here never gets a "later turn" to discover it subsumes a
-        // new arrival from its own side, so this direction can't be
-        // narrowed to a single pivot the way that pass's queue-driven
-        // eventual-reprocessing argument allows).
-        // No snapshot needed: this loop never mutates `occ`/`items`, only
-        // reads and possibly returns early.
+        // Is the candidate subsumed by an entry D? D only needs its own literals
+        // to be in the candidate, so every literal of the candidate is checked.
         for (candidate) |l| {
             const list = occ.getPtr(l) orelse continue;
             for (list.items) |idx| {
@@ -634,10 +576,8 @@ const IndexedKept = struct {
             }
         }
 
-        // "Does candidate subsume an existing entry D" (candidate subset
-        // D)? Any such D must contain EVERY literal of candidate, so it
-        // appears in occ[l] for every l in candidate -- scanning just the
-        // cheapest one is sufficient here.
+        // Does the candidate subsume an entry D? D contains every literal of the
+        // candidate, so the shortest occurrence list is enough.
         var pivot = candidate[0];
         var pivot_len = occLen(occ, pivot);
         for (candidate[1..]) |l| {
@@ -647,10 +587,7 @@ const IndexedKept = struct {
                 pivot_len = len;
             }
         }
-        // No snapshot needed here either: this loop only nulls out entries
-        // in `self.items`, never appends/removes from `occ[pivot]`'s own
-        // list (that only happens once, below, for candidate's own
-        // literals, after this loop has finished).
+
         if (occ.getPtr(pivot)) |list| {
             for (list.items) |idx| {
                 const k = self.items.items[idx] orelse continue;
@@ -721,10 +658,8 @@ fn buildCnf(alloc: Allocator, features2ids: *const std.StringHashMap(i32), n: *N
     }
 }
 
-/// Converts one constraint to CNF: negation normal form, then
-/// distribution of `or` over `and`, then literal resolution -- see the
-/// module doc comment above for why the distribute step itself is
-/// subsumption-pruned rather than a plain, unguarded pairwise distribute.
+/// Converts one constraint to CNF: negation normal form, distribution of `or`
+/// over `and` with subsumption pruning, then feature ids.
 pub fn generateClauses(alloc: Allocator, features2ids: *const std.StringHashMap(i32), root: *Node) CnfError![][]i32 {
     const in_nnf = try nnf(alloc, root, false);
     return buildCnf(alloc, features2ids, in_nnf);
@@ -823,7 +758,7 @@ test "2-arg aggregate call captures scope and attribute separately" {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    const parsed = try parseText(alloc, "sum(SomeFeature, Power) > 120");
+    const parsed = try parseText(alloc, "sum(Power, SomeFeature) > 120");
     try std.testing.expect(parsed.full.* == .cmp);
     const lhs = parsed.full.cmp.lhs;
     try std.testing.expect(lhs.* == .aggregate);
@@ -974,5 +909,3 @@ test "IndexedKept: a later clause evicts an earlier one it subsumes, past thresh
     }
     try std.testing.expect(!found_long);
 }
-
-

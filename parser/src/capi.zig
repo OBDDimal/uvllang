@@ -1,23 +1,10 @@
-//! C ABI surface for the shared library, called from Python via ctypes.
-//! This module should stay a thin marshalling layer -- decode C-ABI
-//! arguments, call into the same shared modules the native binaries use
-//! (pipeline.zig, recovery.zig, smt/writer.zig), encode the result back out --
-//! not a second implementation of any of their logic.
+//! C ABI of the shared library, used from Python through ctypes and from JS.
+//! A thin layer that decodes the arguments, calls the modules the native
+//! tools use and encodes the result. It holds no logic of its own.
 //!
-//! Three entry points:
-//!   - `uvl_source_to_cnf`: full pipeline (lex, parse, build hierarchy,
-//!     generate CNF) on raw UVL source text, writing DIMACS to an
-//!     in-memory buffer instead of a file. Shares its actual clause-
-//!     building and warning logic with the `uvl2cnf` CLI (uvl2cnf.zig) via
-//!     pipeline.zig.
-//!   - `uvl_hierarchy_to_cnf`: only the CNF-generation step, for callers
-//!     that already parsed the file themselves and supply the hierarchy
-//!     and constraints as flat arrays (Lark/ANTLR).
-//!   - `uvl_dimacs_to_uvl`: CNF -> UVL recovery (any2uvl).
-//!
-//! Each call runs in a scratch arena that's torn down before returning;
-//! only the output buffer survives, allocated with `gpa` so it outlives
-//! the arena and can be freed independently via `uvl_free_buffer`.
+//! Each call runs in a scratch arena that is freed before returning. Only the
+//! output buffer survives. It is allocated with `gpa` and released with
+//! `uvl_free_buffer`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -29,22 +16,29 @@ const cnf = @import("cnf");
 const constraint = @import("constraint");
 const subsumption = @import("subsumption");
 const recovery = @import("recovery");
+const smt_reader = @import("smt_reader");
+const featuremodel = @import("featuremodel");
+const legacy_writer = @import("legacy_writer");
 const pipeline = @import("pipeline");
 const smt = @import("smt_writer");
 const conversion = @import("conversion");
 
-// wasm32-emscripten (the Pyodide build, see build.zig's `pyodide` option)
-// has no working `std.Io.Threaded` (its POSIX layer is missing the
-// getrandom/errno bindings that backing implementation needs) and no
-// SmpAllocator (which requires multiple threads) -- both are swapped out
-// for wasm-safe equivalents. Native builds are unaffected.
+// wasm32-emscripten (the Pyodide build) has no working `std.Io.Threaded` and
+// no SmpAllocator, so both are replaced there.
 pub const std_options_debug_io: std.Io = if (builtin.target.cpu.arch.isWasm())
     std.Io.failing
 else
     std.Options.debug_threaded_io.?.io();
 
-const gpa = if (builtin.target.cpu.arch.isWasm())
-    std.heap.page_allocator
+// On Pyodide the library is a side module and must allocate through the
+// host's malloc and free. `page_allocator` grows the shared memory with a raw
+// `memory.grow`, which detaches the typed-array views of Emscripten and
+// crashes the runtime. The standalone JS build has no libc and uses Zig's
+// `wasm_allocator`.
+const gpa = if (builtin.target.os.tag == .freestanding and builtin.target.cpu.arch.isWasm())
+    std.heap.wasm_allocator
+else if (builtin.target.cpu.arch.isWasm())
+    std.heap.c_allocator
 else
     std.heap.smp_allocator;
 
@@ -65,6 +59,15 @@ export fn uvl_last_error() callconv(.c) [*:0]const u8 {
     return last_error_buf[0..last_error_len :0];
 }
 
+/// Allocates `len` bytes for the caller (the JS wrapper stages its input in
+/// wasm memory) to be released with `uvl_free_buffer`. Null if out of memory or
+/// `len == 0`.
+export fn uvl_alloc(len: usize) callconv(.c) ?[*]u8 {
+    if (len == 0) return null;
+    const slice = gpa.alloc(u8, len) catch return null;
+    return slice.ptr;
+}
+
 export fn uvl_free_buffer(ptr: [*]const u8, len: usize) callconv(.c) void {
     if (len == 0) return;
     const slice: []u8 = @constCast(ptr[0..len]);
@@ -80,19 +83,36 @@ const StatusCode = enum(i32) {
     invalid_input = 6,
 };
 
+/// Sets the message for a failed CNF conversion, naming the construct.
+fn setConversionError(name: []const u8, err: anyerror) void {
+    switch (err) {
+        error.NeedsRisky => setError("{s}: converting {s} can blow up; set risky to do it anyway", .{ name, conversion.diagnostic() }),
+        error.EnumerationTooLarge => setError("{s}: {s}", .{ name, conversion.diagnostic() }),
+        else => if (parser.expand.describe(err)) |text| setError("{s}: {s}", .{ name, text }) else setSyntaxError(name, err),
+    }
+}
+
+/// A parse error with the problem `parseModel` found, or the line of a syntax error.
+fn setSyntaxError(name: []const u8, err: anyerror) void {
+    const detail = parser.diagnostic();
+    if (detail.len > 0) {
+        setError("{s}: {t}: {s}", .{ name, err, detail });
+    } else {
+        setError("{s}: {t}{f}", .{ name, err, lexer.Near{ .err = err } });
+    }
+}
+
 fn statusForError(err: anyerror) StatusCode {
     return switch (err) {
         error.UnterminatedString, error.UnexpectedChar => .lex_error,
         error.UnexpectedToken, error.UnexpectedEnd => .parse_error,
         error.UnknownFeature => .unknown_feature,
-        error.NoRoot, error.InvalidInput, error.NoFeatures, error.NoHeader => .invalid_input,
+        error.NeedsRisky, error.EnumerationTooLarge, error.TooManyFeatureInstances, error.UnboundedFeatureCardinality, error.InstanceNameCollision, error.UnknownReference, error.NotBoolean, error.NoRoot, error.InvalidInput, error.DuplicateFeature, error.NoFeatures, error.UnsupportedStructure, error.NoHeader => .invalid_input,
         else => .out_of_memory,
     };
 }
 
-/// See pipeline.zig's NonBooleanCounts -- defined there so uvl2cnf.zig
-/// (uvl2cnf --loud) and this file (UVL(drop_non_boolean=False)) share
-/// one isThreatening instead of each tracking their own copy.
+/// See `pipeline.NonBooleanCounts`.
 pub const NonBooleanCounts = pipeline.NonBooleanCounts;
 
 fn sourceToCnfImpl(
@@ -100,15 +120,18 @@ fn sourceToCnfImpl(
     source: []const u8,
     do_simplify: bool,
     no_ssr: bool,
-    do_conversion: bool,
+    flags: u8,
     out_ptr: *[*]const u8,
     out_len: *usize,
     out_non_boolean: *NonBooleanCounts,
 ) !void {
+    const do_conversion = flags & 1 != 0;
+    const risky = flags & 2 != 0;
     const tokens = try lexer.tokenize(alloc, source);
-    const result = try parser.parseModel(alloc, tokens);
+    const parsed = try parser.parseModel(alloc, tokens);
+    const result = try parser.expand.run(alloc, &parsed, do_conversion and risky);
 
-    const built = try pipeline.buildClauses(alloc, &result, do_conversion);
+    const built = try pipeline.buildClauses(alloc, &result, do_conversion, risky);
     var ids = built.ids;
     const clauses = built.clauses;
 
@@ -135,19 +158,10 @@ fn sourceToCnfImpl(
     out_len.* = owned.len;
 }
 
-/// `do_simplify`: gates the global subsumption/SSR simplify pass, matching
-/// the `uvl2cnf` CLI's `--simplify` flag -- off by default there and here,
-/// so the CLI and the Python API produce the same clause set for the same
-/// input unless the caller explicitly opts in. See
-/// README.md#cnf-clause-set-simplification. `no_ssr`, when `do_simplify`
-/// is set, skips self-subsuming resolution and keeps plain subsumption
-/// elimination only, matching `uvl2cnf --simplify --no-ssr`; ignored when
-/// `do_simplify` is unset.
-/// `do_conversion`: gates the UVLParser-paper conversion strategies for
-/// group cardinality and feature-local constraint attributes, matching
-/// the `uvl2cnf` CLI's `--conversion` flag -- off by default, so both
-/// constructs are silently dropped unless the caller opts in. See
-/// conversion.zig / README.md#non-boolean-constructs.
+/// `do_simplify` is `uvl2cnf --simplify` (see
+/// README.md#cnf-clause-set-simplification) and `no_ssr` is `--no-ssr`.
+/// `do_conversion` is `--conversion` (see conversion.zig). Both are off by
+/// default, as in the CLI.
 export fn uvl_source_to_cnf(
     src_ptr: [*]const u8,
     src_len: usize,
@@ -160,26 +174,39 @@ export fn uvl_source_to_cnf(
 ) callconv(.c) i32 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    sourceToCnfImpl(arena_state.allocator(), src_ptr[0..src_len], do_simplify != 0, no_ssr != 0, do_conversion != 0, out_ptr, out_len, out_non_boolean) catch |err| {
-        setError("uvl_source_to_cnf: {t}", .{err});
-        return @intFromEnum(statusForError(err));
+    sourceToCnfImpl(arena_state.allocator(), src_ptr[0..src_len], do_simplify != 0, no_ssr != 0, do_conversion, out_ptr, out_len, out_non_boolean) catch |err| {
+        setConversionError("uvl_source_to_cnf", err);
+        return @backingInt(statusForError(err));
     };
-    return @intFromEnum(StatusCode.ok);
+    return @backingInt(StatusCode.ok);
 }
 
-/// Single source of truth for "does this model use constructs above the
-/// Boolean language level that a strict caller should refuse over" --
-/// `NonBooleanCounts.isThreatening` (pipeline.zig), shared with `uvl2cnf
-/// --loud` (uvl2cnf.zig). Callers that already parsed elsewhere (Lark/
-/// ANTLR, via `uvl_hierarchy_to_cnf`) merge their own tree-walk counts
-/// into a `NonBooleanCounts` in Python before calling this.
+/// Whether a strict caller should refuse the model (see
+/// `NonBooleanCounts.isThreatening`). Lark and ANTLR callers merge their own
+/// counts in Python first.
 export fn uvl_is_non_boolean_threatening(counts: *const NonBooleanCounts, do_conversion: u8) callconv(.c) u8 {
     return @intFromBool(counts.isThreatening(do_conversion != 0));
 }
 
-fn sourceToSmtImpl(alloc: Allocator, source: []const u8, out_ptr: *[*]const u8, out_len: *usize) !void {
+/// Sets the limits (0: the default) for the conversions that follow on this
+/// thread; they only matter for the risky ones.
+export fn uvl_set_limits(max_clauses: u32, max_instances: u32) callconv(.c) void {
+    builder_mod.setLimits(max_clauses, max_instances);
+}
+
+/// Switches the warnings about the model (vector attributes, imports, ...) on
+/// or off on this thread. They are on by default.
+export fn uvl_set_parse_warnings(on: u8) callconv(.c) void {
+    parser.parse_warnings = on != 0;
+}
+
+fn sourceToSmtImpl(alloc: Allocator, source: []const u8, risky: bool, out_ptr: *[*]const u8, out_len: *usize) !void {
     const tokens = try lexer.tokenize(alloc, source);
-    const result = try parser.parseModel(alloc, tokens);
+    const parsed = try parser.parseModel(alloc, tokens);
+    const result = try parser.expand.run(alloc, &parsed, risky);
+    if (!risky and result.builder.cardinality_feature_count > 0) {
+        return conversion.refuse(error.NeedsRisky, "{d} feature cardinality annotation(s) above 1", .{result.builder.cardinality_feature_count});
+    }
 
     var aw = std.Io.Writer.Allocating.init(gpa);
     defer aw.deinit();
@@ -189,23 +216,22 @@ fn sourceToSmtImpl(alloc: Allocator, source: []const u8, out_ptr: *[*]const u8, 
     out_len.* = owned.len;
 }
 
-/// Full pipeline: raw UVL source -> SMT-LIB 2 text, backing the native
-/// `uvl2smt` binary and (for backend="zig") `UVL.to_smt()`. Unlike
-/// `uvl_source_to_cnf`, not restricted to the Boolean language level --
-/// see smt/writer.zig.
+/// UVL source to SMT-LIB 2 text (`uvl2smt`, `UVL.to_smt()`). Not limited to
+/// the Boolean language level, see smt/writer.zig.
 export fn uvl_source_to_smt(
     src_ptr: [*]const u8,
     src_len: usize,
+    risky: u8,
     out_ptr: *[*]const u8,
     out_len: *usize,
 ) callconv(.c) i32 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    sourceToSmtImpl(arena_state.allocator(), src_ptr[0..src_len], out_ptr, out_len) catch |err| {
-        setError("uvl_source_to_smt: {t}", .{err});
-        return @intFromEnum(statusForError(err));
+    sourceToSmtImpl(arena_state.allocator(), src_ptr[0..src_len], risky != 0, out_ptr, out_len) catch |err| {
+        setConversionError("uvl_source_to_smt", err);
+        return @backingInt(statusForError(err));
     };
-    return @intFromEnum(StatusCode.ok);
+    return @backingInt(StatusCode.ok);
 }
 
 const no_index: u32 = 0xFFFFFFFF;
@@ -221,16 +247,10 @@ fn writeBytes(w: *std.Io.Writer, bytes: []const u8) !void {
     try w.writeAll(bytes);
 }
 
-/// Full pipeline, second entry point: lex+parse (a fresh pass, independent
-/// of `uvl_source_to_cnf`) to extract everything Lark/ANTLR's extractor and
-/// hierarchy builder do -- feature list (document order) + types,
-/// hierarchy (edges/groups/parent, all four group kinds, not just or/xor),
-/// attributes, and raw constraint text -- so Python can back
-/// `.feature_types`/`.feature_attributes`/`.boolean_constraints`/
-/// `.arithmetic_constraints`/`.builder()`/`to_smt()` for backend="zig" too.
-/// Deliberately does NOT also produce CNF -- `uvl_source_to_cnf` already
-/// does that fast, and this is for callers who need the rest of the
-/// extraction, called lazily on first access from the Python side.
+/// Parses UVL source and returns what the Python properties need: the
+/// features in document order with their types, the hierarchy with all group
+/// kinds, the attributes and the constraint texts. It does not produce CNF,
+/// `uvl_source_to_cnf` does that.
 fn parseSourceFullImpl(alloc: Allocator, source: []const u8, out_ptr: *[*]const u8, out_len: *usize) !void {
     const tokens = try lexer.tokenize(alloc, source);
     const result = try parser.parseModel(alloc, tokens);
@@ -262,7 +282,7 @@ fn parseSourceFullImpl(alloc: Allocator, source: []const u8, out_ptr: *[*]const 
         for (info.groups.items) |g| {
             const member_idx = try alloc.alloc(u32, g.members.items.len);
             for (g.members.items, 0..) |m, i| member_idx[i] = index.get(m).?;
-            try groups.append(alloc, .{ .parent = parent_idx, .kind = @intFromEnum(g.kind), .members = member_idx });
+            try groups.append(alloc, .{ .parent = parent_idx, .kind = @backingInt(g.kind), .members = member_idx });
         }
     }
 
@@ -293,11 +313,8 @@ fn parseSourceFullImpl(alloc: Allocator, source: []const u8, out_ptr: *[*]const 
         }
     }
 
-    // is_boolean=1 when `c.node` is non-null, i.e. Boolean-encodable
-    // (matches BaseFeatureExtractor.boolean_constraints/arithmetic_constraints'
-    // meaning: convertible to CNF or not) -- the ground truth constraint.zig
-    // itself already computed while parsing, so the Python side doesn't
-    // need to re-derive it with a text heuristic.
+    // is_boolean is 1 when the constraint is Boolean-encodable, so that
+    // Python need not guess from the text.
     try writeU32(w, @intCast(result.constraints.len));
     for (result.constraints) |c| {
         try writeBytes(w, c.text);
@@ -318,10 +335,10 @@ export fn uvl_parse_source_full(
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     parseSourceFullImpl(arena_state.allocator(), src_ptr[0..src_len], out_ptr, out_len) catch |err| {
-        setError("uvl_parse_source_full: {t}", .{err});
-        return @intFromEnum(statusForError(err));
+        setSyntaxError("uvl_parse_source_full", err);
+        return @backingInt(statusForError(err));
     };
-    return @intFromEnum(StatusCode.ok);
+    return @backingInt(StatusCode.ok);
 }
 
 pub const CEdge = extern struct {
@@ -361,11 +378,15 @@ fn hierarchyToCnfImpl(
     constraints: []const [*:0]const u8,
     do_simplify: bool,
     no_ssr: bool,
-    do_conversion: bool,
+    flags: u8,
     out_ptr: *[*]const u8,
     out_len: *usize,
     out_non_boolean: *NonBooleanCounts,
 ) !void {
+    const do_conversion = flags & 1 != 0;
+    if (do_conversion and flags & 2 == 0 and cardinality_groups.len > 0) {
+        return conversion.refuse(error.NeedsRisky, "{d} group cardinalities", .{cardinality_groups.len});
+    }
     const names = try alloc.alloc([]const u8, features_c.len);
     for (features_c, 0..) |c_str, i| names[i] = std.mem.span(c_str);
 
@@ -432,14 +453,10 @@ fn hierarchyToCnfImpl(
         const tokens = try lexer.tokenize(alloc, text);
         const parsed = try constraint.parseConstraint(alloc, tokens, 0);
         if (parsed.node == null) {
-            // attribute ref / comparison: not CNF-encodable. Lark/ANTLR's
-            // own text-based classification (feature_extraction.py's
-            // _is_arithmetic_constraint) can't reliably tell these apart
-            // from a boolean constraint (e.g. a dotted reference used with
-            // no comparison operator at all, like `A.enabled => B`), so
-            // this -- the same syntactic check `uvl_source_to_cnf` already
-            // does for zig -- is the source of truth for all three
-            // backends.
+            // An attribute reference or comparison is not CNF-encodable. The
+            // text heuristic of the Lark and ANTLR extractors cannot tell
+            // `A.enabled => B` from a comparison, so this check decides for
+            // all backends.
             const trimmed = std.mem.trim(u8, text, " \t\r\n");
             if (parsed.saw_dot) {
                 pipeline.dbgPrint("Info: Skipping constraint {d}: '{s}' (LL: attribute-reference)\n", .{ idx, trimmed });
@@ -453,8 +470,7 @@ fn hierarchyToCnfImpl(
         const node = parsed.node.?;
         const node_clauses = constraint.generateClauses(alloc, &ids, node) catch |err| switch (err) {
             error.UnknownFeature => {
-                pipeline.dbgPrint("Warning: could not convert constraint {d}: unknown feature reference\n", .{idx});
-                continue;
+                return error.UnknownFeature;
             },
             else => return err,
         };
@@ -485,19 +501,11 @@ fn hierarchyToCnfImpl(
     out_len.* = owned.len;
 }
 
-/// Hybrid pipeline: caller already parsed the model; only CNF generation
-/// runs here. `features_ptr` is the full feature-name table; every other
-/// array indexes into it. `cardinality_groups`/`do_conversion` mirror
-/// `uvl_source_to_cnf`'s `conversion` flag (see conversion.zig) --
-/// feature-local constraint attributes need no separate parameter here,
-/// since the caller (Lark/ANTLR, when conversion is requested) folds
-/// their text into `constraints_ptr` and this function's constraint loop
-/// already treats every entry identically. `out_non_boolean` is only
-/// ever populated with `attribute_ref_constraints`/`comparison_constraints`
-/// -- the other Tier 1/Tier 3 categories in NonBooleanCounts depend on
-/// raw source this function never sees (only `uvl_source_to_cnf` sees
-/// it); callers using this hybrid path (Lark/ANTLR) get those from their
-/// own tree walk instead and merge the two.
+/// CNF generation for a model the caller already parsed (Lark, ANTLR).
+/// `features_ptr` is the feature-name table that every other array indexes
+/// into. With `do_conversion` the caller adds feature-local constraint texts
+/// to `constraints_ptr`. `out_non_boolean` only gets the comparison counts,
+/// the caller counts the rest in its own tree walk.
 export fn uvl_hierarchy_to_cnf(
     features_ptr: [*]const [*:0]const u8,
     n_features: usize,
@@ -535,20 +543,20 @@ export fn uvl_hierarchy_to_cnf(
         constraints_ptr[0..n_constraints],
         do_simplify != 0,
         no_ssr != 0,
-        do_conversion != 0,
+        do_conversion,
         out_ptr,
         out_len,
         out_non_boolean,
     ) catch |err| {
-        setError("uvl_hierarchy_to_cnf: {t}", .{err});
-        return @intFromEnum(statusForError(err));
+        setConversionError("uvl_hierarchy_to_cnf", err);
+        return @backingInt(statusForError(err));
     };
-    return @intFromEnum(StatusCode.ok);
+    return @backingInt(StatusCode.ok);
 }
 
-/// CNF -> UVL recovery (any2uvl). `optimize`/`by_name` gate the greedy
-/// CTC-reduction pass and its name-similarity parent tie-break; see
-/// recovery.zig for the full algorithm.
+/// CNF to UVL recovery (`any2uvl`). `optimize` enables the greedy reduction
+/// of cross-tree constraints and `by_name` the name-similarity tie-break for
+/// parents, see recovery.zig.
 export fn uvl_dimacs_to_uvl(
     dimacs_ptr: [*]const u8,
     dimacs_len: usize,
@@ -563,10 +571,121 @@ export fn uvl_dimacs_to_uvl(
 
     const text = recovery.recover(alloc, gpa, dimacs_ptr[0..dimacs_len], optimize != 0, by_name != 0) catch |err| {
         setError("uvl_dimacs_to_uvl: {t}", .{err});
-        return @intFromEnum(statusForError(err));
+        return @backingInt(statusForError(err));
     };
 
     out_ptr.* = text.ptr;
     out_len.* = text.len;
-    return @intFromEnum(StatusCode.ok);
+    return @backingInt(StatusCode.ok);
+}
+
+/// SMT-LIB 2 to UVL recovery (`any2uvl`) for the dialect `uvl2smt` writes.
+/// Asserts that are not Boolean over declared features become UVL constraints
+/// as they are. `optimize` and `by_name` as in `uvl_dimacs_to_uvl`.
+export fn uvl_smt_to_uvl(
+    smt_ptr: [*]const u8,
+    smt_len: usize,
+    optimize: u8,
+    by_name: u8,
+    out_ptr: *[*]const u8,
+    out_len: *usize,
+) callconv(.c) i32 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const text = smt_reader.recoverFromSmt(alloc, gpa, smt_ptr[0..smt_len], optimize != 0, by_name != 0) catch |err| {
+        setError("uvl_smt_to_uvl: {t}", .{err});
+        return @backingInt(statusForError(err));
+    };
+
+    out_ptr.* = text.ptr;
+    out_len.* = text.len;
+    return @backingInt(StatusCode.ok);
+}
+
+/// FeatureIDE XML to UVL. The hierarchy is explicit, so this is a direct
+/// conversion (featuremodel.zig) without `optimize` and `by_name`.
+export fn uvl_featureide_to_uvl(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    out_ptr: *[*]const u8,
+    out_len: *usize,
+) callconv(.c) i32 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const text = featuremodel.featureideToUvl(arena_state.allocator(), gpa, src_ptr[0..src_len]) catch |err| {
+        setError("uvl_featureide_to_uvl: {t}: {s}", .{ err, featuremodel.lastDiagnostic() });
+        return @backingInt(statusForError(err));
+    };
+    out_ptr.* = text.ptr;
+    out_len.* = text.len;
+    return @backingInt(StatusCode.ok);
+}
+
+/// SXFM to UVL, a direct conversion like `uvl_featureide_to_uvl`.
+export fn uvl_sxfm_to_uvl(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    out_ptr: *[*]const u8,
+    out_len: *usize,
+) callconv(.c) i32 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const text = featuremodel.sxfmToUvl(arena_state.allocator(), gpa, src_ptr[0..src_len]) catch |err| {
+        setError("uvl_sxfm_to_uvl: {t}: {s}", .{ err, featuremodel.lastDiagnostic() });
+        return @backingInt(statusForError(err));
+    };
+    out_ptr.* = text.ptr;
+    out_len.* = text.len;
+    return @backingInt(StatusCode.ok);
+}
+
+fn uvlToLegacy(
+    comptime name: []const u8,
+    format: legacy_writer.Format,
+    src_ptr: [*]const u8,
+    src_len: usize,
+    do_conversion: u8,
+    out_ptr: *[*]const u8,
+    out_len: *usize,
+) i32 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const text = legacy_writer.convert(arena_state.allocator(), gpa, src_ptr[0..src_len], format, do_conversion & 1 != 0, do_conversion & 2 != 0) catch |err| {
+        if (err == error.NeedsRisky or err == error.EnumerationTooLarge or parser.expand.describe(err) != null) {
+            setConversionError(name, err);
+        } else if (parser.diagnostic().len > 0) {
+            setSyntaxError(name, err);
+        } else {
+            setError(name ++ ": {t}{f}: {s}", .{ err, lexer.Near{ .err = err }, legacy_writer.lastDiagnostic() });
+        }
+        return @backingInt(statusForError(err));
+    };
+    out_ptr.* = text.ptr;
+    out_len.* = text.len;
+    return @backingInt(StatusCode.ok);
+}
+
+/// UVL -> FeatureIDE XML (`uvl2old --format featureide`). Boolean language
+/// level only; `do_conversion` as `uvl2cnf --conversion`; see legacy_writer.zig.
+export fn uvl_uvl_to_featureide(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    do_conversion: u8,
+    out_ptr: *[*]const u8,
+    out_len: *usize,
+) callconv(.c) i32 {
+    return uvlToLegacy("uvl_uvl_to_featureide", .featureide, src_ptr, src_len, do_conversion, out_ptr, out_len);
+}
+
+/// UVL -> SXFM (`uvl2old --format sxfm`).
+export fn uvl_uvl_to_sxfm(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    do_conversion: u8,
+    out_ptr: *[*]const u8,
+    out_len: *usize,
+) callconv(.c) i32 {
+    return uvlToLegacy("uvl_uvl_to_sxfm", .sxfm, src_ptr, src_len, do_conversion, out_ptr, out_len);
 }

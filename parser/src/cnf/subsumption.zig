@@ -57,7 +57,7 @@ fn isSubset(small_sig: u64, small: []const i32, big_sig: u64, big: []const i32) 
 }
 
 /// Returns Some(l) if `d` can be shortened by removing literal `l`
-/// (`l` ∈ d, `-l` ∈ c), i.e. `(c \ {-l}) ⊆ (d \ {l})`. Returns null if no
+/// (`l` in d, `-l` in c), i.e. `c` without `-l` is a subset of `d` without `l`. Returns null if no
 /// single clashing literal exists (either plain subsumption -- handled
 /// separately -- or no strengthening relation at all).
 fn tryStrengthen(c: []const i32, d: []const i32) ?i32 {
@@ -189,7 +189,7 @@ fn unsatResult(alloc: Allocator, removed: usize, ssr: usize, taut: usize) !Simpl
 /// Candidate generation deliberately differs from the most literal reading
 /// of "pivot = one literal, candidates = occ[pivot] used for everything":
 /// subsumption candidates come from occ[l] (same-sign occurrence lists,
-/// since C ⊆ D requires D to contain every literal of C with the same
+/// since C being a subset of D requires D to contain every literal of C with the same
 /// sign -- picking the cheapest such l as pivot is sufficient, because any
 /// actual subsumption relationship is still found when the *other* clause
 /// of the pair is processed, using its own pivot). Strengthening
@@ -512,9 +512,8 @@ test "7: chained strengthening reaches fixpoint" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    // (1∨2∨3) ∧ (¬1∨2∨3) ∧ (¬2∨3) is logically equivalent to (3) alone:
-    // if 3 is false, clause 3 forces ¬2, then clause 1 forces 1, then
-    // clause 2 forces ¬1 -- contradiction, so 3 must be true.
+    // (1 | 2 | 3) & (-1 | 2 | 3) & (-2 | 3) is equivalent to (3): if 3 were
+    // false, the third clause forces -2, the first 1 and the second -1.
     const input = [_][]const i32{ &.{ 1, 2, 3 }, &.{ -1, 2, 3 }, &.{ -2, 3 } };
     const result = try simplify(alloc, &input, true);
     try expectClauseSetEqual(alloc, &[_][]const i32{&.{3}}, result.clauses);

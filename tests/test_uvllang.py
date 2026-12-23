@@ -25,7 +25,9 @@ def _ids_by_name(cnf):
     """name -> id, from a CNF's own "c <id> <name>" comments (uvl2cnf's
     id assignment is deterministic but not caller-chosen, so tests read
     it back instead of asserting a fixed numbering)."""
-    return {name: int(ident) for _, ident, name in (c.split(" ", 2) for c in cnf.comments)}
+    return {
+        name: int(ident) for _, ident, name in (c.split(" ", 2) for c in cnf.comments)
+    }
 
 
 # Test data for all example files
@@ -175,7 +177,9 @@ def test_group_kind_cnf_encoding(kind, backend):
     for clause in spec["expected"]:
         assert clause in cnf.clauses, f"{kind}: missing {clause} in {cnf.clauses}"
     for clause in spec["excluded"]:
-        assert clause not in cnf.clauses, f"{kind}: unexpected {clause} in {cnf.clauses}"
+        assert (
+            clause not in cnf.clauses
+        ), f"{kind}: unexpected {clause} in {cnf.clauses}"
     assert len(cnf.clauses) == len(spec["expected"]), f"{kind}: {cnf.clauses}"
 
 
@@ -223,6 +227,45 @@ features
         assert builder.feature_hierarchy is not None
         assert set(builder.feature_hierarchy.keys()) == set(model.features)
         assert len(builder.feature_hierarchy) == 173
+
+    def test_num_features_and_num_constraints(self, backend):
+        eshop_file = os.path.join(
+            os.path.dirname(__file__), "..", "examples", "eshop.uvl"
+        )
+        model = UVL(from_file=eshop_file, backend=backend)
+        assert model.num_features == len(model.features) == 173
+        assert model.num_constraints == len(model.constraints)
+
+    def test_feature_tree_covers_every_feature_exactly_once(self, backend):
+        """feature_tree's node count matches num_features and no feature
+        is repeated -- builder().feature_hierarchy's "groups" list
+        redundantly wraps every plain mandatory/optional child as its own
+        single-member "mandatory_children"/"optional_children" group in
+        addition to the flat "children" edge, so a naive walk of both
+        would double every feature."""
+        eshop_file = os.path.join(
+            os.path.dirname(__file__), "..", "examples", "eshop.uvl"
+        )
+        model = UVL(from_file=eshop_file, backend=backend)
+        tree = model.feature_tree
+        assert tree is not None
+        assert tree["name"] == model.builder().root_feature
+
+        seen = []
+
+        def walk(node):
+            seen.append(node["name"])
+            for child in node["mandatory"]:
+                walk(child)
+            for child in node["optional"]:
+                walk(child)
+            for group in node["groups"]:
+                assert group["type"] not in ("mandatory_children", "optional_children")
+                for member in group["members"]:
+                    walk(member)
+
+        walk(tree)
+        assert len(seen) == len(set(seen)) == model.num_features == 173
 
     def test_implication_constraints_automotive01(self, backend):
         automotive_file = os.path.join(
@@ -579,7 +622,7 @@ class TestSimplify:
 
 
 class TestConversion:
-    """conversion=True applies the UVLParser paper's conversion strategies
+    """conversion=True, risky=True applies the UVLParser paper's conversion strategies
     for group cardinality and feature-local constraint attributes instead
     of dropping them, identically on all three backends -- see
     parser/src/cnf/conversion.zig / README.md#non-boolean-constructs."""
@@ -590,6 +633,7 @@ class TestConversion:
             from_str=TestNonBooleanConstructs.GROUP_CARDINALITY,
             backend=backend,
             conversion=True,
+            risky=True,
         )
         cnf = model.to_cnf()
         assert cnf.clauses is not None
@@ -600,6 +644,7 @@ class TestConversion:
             from_str=TestNonBooleanConstructs.CONSTRAINT_ATTRIBUTE,
             backend=backend,
             conversion=True,
+            risky=True,
         )
         cnf = model.to_cnf()
         assert cnf.clauses is not None
@@ -608,19 +653,20 @@ class TestConversion:
         self,
     ):
         """The zig-native parser and the Lark/ANTLR extractors must
-        produce byte-identical CNF clause sets under conversion=True."""
+        produce byte-identical CNF clause sets under conversion=True, risky=True."""
         for example in ("group-cardinality.uvl", "feature-local-constraint.uvl"):
             example_file = os.path.join(
                 os.path.dirname(__file__), "..", "examples", example
             )
-            reference = UVL(from_file=example_file, backend="zig", conversion=True)
-            ids = {f: i + 1 for i, f in enumerate(sorted(reference.features))}
-            ref_clauses = {
-                tuple(sorted(c)) for c in reference.to_cnf(ids).clauses
-            }
+            reference = UVL(
+                from_file=example_file, backend="zig", conversion=True, risky=True
+            )
+            ref_clauses = {tuple(sorted(c)) for c in reference.to_cnf().clauses}
             for backend in ("lark", "antlr"):
-                model = UVL(from_file=example_file, backend=backend, conversion=True)
-                clauses = {tuple(sorted(c)) for c in model.to_cnf(ids).clauses}
+                model = UVL(
+                    from_file=example_file, backend=backend, conversion=True, risky=True
+                )
+                clauses = {tuple(sorted(c)) for c in model.to_cnf().clauses}
                 assert clauses == ref_clauses, (example, backend)
 
     @pytest.mark.parametrize("backend", BACKENDS)
@@ -630,9 +676,11 @@ class TestConversion:
         example_file = os.path.join(
             os.path.dirname(__file__), "..", "examples", "group-cardinality.uvl"
         )
-        model = UVL(from_file=example_file, backend=backend, conversion=True)
+        model = UVL(
+            from_file=example_file, backend=backend, conversion=True, risky=True
+        )
+        cnf = model.to_cnf()
         ids = {f: i + 1 for i, f in enumerate(sorted(model.features))}
-        cnf = model.to_cnf(ids)
         members = [ids["FeatureA"], ids["FeatureB"], ids["FeatureC"], ids["FeatureD"]]
 
         from pysat.solvers import Glucose3
@@ -648,7 +696,7 @@ class TestConversion:
 
     @pytest.mark.parametrize("backend", BACKENDS)
     def test_feature_local_constraint_extraction_matches_top_level(self, backend):
-        """A feature-local `constraint A => B` under conversion=True must
+        """A feature-local `constraint A => B` under conversion=True, risky=True must
         produce the exact same clause as writing `A => B` as a top-level
         constraint."""
         top_level = """\
@@ -669,29 +717,30 @@ features
             B
 """
         m1 = UVL(from_str=top_level, backend=backend)
-        m2 = UVL(from_str=local, backend=backend, conversion=True)
-        ids = {f: i + 1 for i, f in enumerate(sorted(m1.features))}
-        c1 = {tuple(sorted(c)) for c in m1.to_cnf(ids).clauses}
-        c2 = {tuple(sorted(c)) for c in m2.to_cnf(ids).clauses}
+        m2 = UVL(from_str=local, backend=backend, conversion=True, risky=True)
+        c1 = {tuple(sorted(c)) for c in m1.to_cnf().clauses}
+        c2 = {tuple(sorted(c)) for c in m2.to_cnf().clauses}
         assert c1 == c2
 
     @pytest.mark.parametrize("backend", BACKENDS)
-    def test_feature_cardinality_still_raises_under_conversion(self, backend):
-        """Feature cardinality is explicitly deferred future work -- see
-        README.md#non-boolean-constructs -- and must keep raising even with
-        conversion=True."""
+    def test_feature_cardinality_is_converted_on_request(self, backend):
+        """Clones are only created on request -- see
+        README.md#feature-cardinality."""
         example_file = os.path.join(
             os.path.dirname(__file__), "..", "examples", "feature-cardinality.uvl"
         )
-        model = UVL(from_file=example_file, backend=backend, conversion=True)
         with pytest.raises(NonBooleanConstructError):
-            model.to_cnf()
+            UVL(from_file=example_file, backend=backend).to_cnf()
+        model = UVL(
+            from_file=example_file, backend=backend, conversion=True, risky=True
+        )
+        assert any("@2" in c for c in model.to_cnf().comments)
 
 
 class TestFromCnfAndFileOutputs:
-    """UVL(from_cnf=...) (any2uvl recovery as an alternate constructor),
-    to_dimacs()/to_smt(filepath) (uvl2cnf/uvl2smt as file-writing methods),
-    and the source/exactly-one-of validation around them."""
+    """UVL(from_cnf=...) / content-triaged UVL(from_file=...) recovery,
+    to_dimacs()/to_smt()/to_uvl()/to_file() as file-writing methods, and
+    the source validation around them."""
 
     UVL_SOURCE = "features\n    Root\n        mandatory\n            A\n        optional\n            B\n"
 
@@ -699,17 +748,19 @@ class TestFromCnfAndFileOutputs:
         with pytest.raises(ValueError):
             UVL()
         with pytest.raises(ValueError):
-            UVL(from_str=self.UVL_SOURCE, from_cnf="unused.dimacs")
+            UVL(from_str=self.UVL_SOURCE, from_file="unused.uvl")
 
-    def test_recovery_kwargs_require_from_cnf(self):
+    def test_recovery_kwargs_require_recovered_input(self):
         with pytest.raises(ValueError):
             UVL(from_str=self.UVL_SOURCE, optimize=True)
-
-    def test_from_file_rejects_non_uvl_content(self, tmp_path):
-        bad = tmp_path / "bad.uvl"
-        bad.write_text("p cnf 1 1\n1 0\n")
         with pytest.raises(ValueError):
-            UVL(from_file=str(bad))
+            UVL(from_str=self.UVL_SOURCE, by_name=True)
+
+    def test_from_cnf_rejects_a_path(self, tmp_path):
+        p = tmp_path / "model.dimacs"
+        p.write_text("p cnf 1 1\n1 0\n")
+        with pytest.raises(TypeError):
+            UVL(from_cnf=str(p))
 
     def test_to_dimacs_writes_a_loadable_dimacs_file(self, tmp_path):
         model = UVL(from_str=self.UVL_SOURCE)
@@ -727,27 +778,68 @@ class TestFromCnfAndFileOutputs:
         assert model.to_smt(str(out)) is None
         assert out.read_text() == text
 
-    def test_from_cnf_via_file_path_round_trips(self, tmp_path):
+    def test_to_uvl_and_to_file_are_verbatim_for_a_uvl_model(self, tmp_path):
+        model = UVL(from_str=self.UVL_SOURCE)
+        assert model.to_uvl() == self.UVL_SOURCE
+        out = tmp_path / "out.uvl"
+        model.to_file(str(out))
+        assert out.read_text() == self.UVL_SOURCE
+
+    def test_from_file_dimacs_is_triaged_and_recovered(self, tmp_path):
         model = UVL(from_str=self.UVL_SOURCE)
         dimacs_path = tmp_path / "model.dimacs"
         model.to_dimacs(str(dimacs_path))
 
-        recovered = UVL(from_cnf=str(dimacs_path))
+        recovered = UVL(from_file=str(dimacs_path))
         assert set(recovered.features) == set(model.features)
         assert recovered.builder().root_feature == model.builder().root_feature
+        assert recovered.to_uvl() == recovered._source  # recovery output
+
+    def test_from_file_smt_is_triaged_and_recovered(self, tmp_path):
+        model = UVL(from_str=self.UVL_SOURCE)
+        smt_path = tmp_path / "model.smt2"
+        model.to_smt(str(smt_path))
+
+        recovered = UVL(from_file=str(smt_path))
+        assert set(recovered.features) == set(model.features)
+
+    def test_from_file_uvl_is_parsed_not_recovered(self, tmp_path):
+        p = tmp_path / "model.uvl"
+        p.write_text(self.UVL_SOURCE)
+        model = UVL(from_file=str(p))
+        assert model.to_uvl() == self.UVL_SOURCE
+
+    def test_from_file_round_trip_dimacs_to_uvl(self, tmp_path):
+        model = UVL(from_str=self.UVL_SOURCE)
+        dimacs_path = tmp_path / "model.dimacs"
+        model.to_dimacs(str(dimacs_path))
+        out = tmp_path / "recovered.uvl"
+        UVL(from_file=str(dimacs_path)).to_file(str(out))
+        assert set(UVL(from_file=str(out)).features) == set(model.features)
 
     def test_from_cnf_via_pysat_cnf_object_round_trips(self):
         model = UVL(from_str=self.UVL_SOURCE)
         recovered = UVL(from_cnf=model.to_cnf())
         assert set(recovered.features) == set(model.features)
 
-    def test_from_cnf_rejects_dimacs_without_a_p_line(self, tmp_path):
-        bad = tmp_path / "bad.dimacs"
-        bad.write_text("1 2 0\n-1 0\n")
-        with pytest.raises(ValueError):
-            UVL(from_cnf=str(bad))
-
     def test_from_cnf_result_usable_on_any_backend(self):
         model = UVL(from_str=self.UVL_SOURCE)
         recovered = UVL(from_cnf=model.to_cnf(), backend="lark")
         assert set(recovered.features) == set(model.features)
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("features\n    Root\n", "uvl"),
+            ("// a comment\nfeatures\n    Root\n", "uvl"),
+            ("namespace Foo\nfeatures\n    Root\n", "uvl"),
+            ("p cnf 3 2\n1 -2 0\n", "dimacs"),
+            ("c 1 Root\nc 2 A\np cnf 2 1\n1 0\n", "dimacs"),
+            ("; feature declarations\n(declare-const A Bool)\n", "smt"),
+            ("\n\n(set-logic QF_UF)\n", "smt"),
+        ],
+    )
+    def test_sniff_format(self, text, expected):
+        from uvllang.uvl import _sniff_format
+
+        assert _sniff_format(text) == expected

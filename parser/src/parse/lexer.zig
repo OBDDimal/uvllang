@@ -9,6 +9,44 @@ pub const LexError = error{
     UnexpectedChar,
 } || Allocator.Error;
 
+threadlocal var diagnostic_buf: [512]u8 = undefined;
+threadlocal var diagnostic_len: usize = 0;
+
+/// The first problem found while reading the current source, in words, or
+/// empty. `tokenize` clears it.
+pub fn diagnostic() []const u8 {
+    return diagnostic_buf[0..diagnostic_len];
+}
+
+pub fn setDiagnostic(comptime fmt: []const u8, args: anytype) void {
+    if (diagnostic_len > 0) return;
+    const text = std.fmt.bufPrint(&diagnostic_buf, fmt, args) catch diagnostic_buf[0..diagnostic_buf.len];
+    diagnostic_len = text.len;
+}
+
+/// The line of the last syntax error on this thread: set by `tokenize` and
+/// `parseModel` when they fail, 0 when no line is known.
+pub threadlocal var error_line: u32 = 0;
+
+/// The line of `err` if it is a syntax error with a known line.
+pub fn errorLine(err: anyerror) ?u32 {
+    const syntax = switch (err) {
+        error.UnterminatedString, error.UnexpectedChar, error.UnexpectedToken, error.UnexpectedEnd => true,
+        else => false,
+    };
+    return if (syntax and error_line > 0) error_line else null;
+}
+
+/// Formats as ` near line N` for a syntax error, else as nothing. Use as
+/// `{f}` after the error name.
+pub const Near = struct {
+    err: anyerror,
+
+    pub fn format(self: Near, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (errorLine(self.err)) |n| try w.print(" near line {d}", .{n});
+    }
+};
+
 fn isDigit(c: u8) bool {
     return c >= '0' and c <= '9';
 }
@@ -299,6 +337,9 @@ pub const Lexer = struct {
 
 pub fn tokenize(alloc: Allocator, src: []const u8) LexError![]Token {
     var l = Lexer{ .src = src, .alloc = alloc };
+    error_line = 0;
+    diagnostic_len = 0;
+    errdefer error_line = l.line;
 
     while (l.pos < l.src.len) {
         const c = l.src[l.pos];

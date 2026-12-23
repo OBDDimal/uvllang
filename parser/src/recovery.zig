@@ -1,8 +1,7 @@
-//! CNF -> UVL recovery (any2uvl). Parses a DIMACS file, builds an
-//! implication graph, detects OR/XOR groups, assigns a shallowest-parent
-//! tree via BFS, and optionally runs a greedy CTC-reduction pass. Reuses
-//! builder.HInfo/ChildEdge/GroupEntry so cnf.hierarchyToCnf can compute
-//! residual CTCs unchanged.
+//! CNF to UVL recovery (`any2uvl`). Parses a DIMACS file, builds an
+//! implication graph, detects OR and XOR groups, assigns a shallowest-parent
+//! tree by BFS and optionally runs a greedy reduction of cross-tree
+//! constraints.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -136,26 +135,70 @@ pub const ParsedDimacs = struct {
     id_to_name: std.AutoHashMap(i32, []const u8),
     name_to_id: std.StringHashMap(i32),
     clauses: std.ArrayList([]i32),
+    /// What plain clauses cannot say, as read from SMT-LIB.
+    declarations: []const Declaration = &.{},
+    groups: []const GroupBounds = &.{},
 };
+
+pub const Declaration = struct {
+    feature: []const u8,
+    feature_type: ?[]const u8 = null,
+    attribute: ?builder_mod.AttributeEntry = null,
+};
+
+pub const GroupBounds = struct {
+    parent: i32,
+    members: []const i32,
+    range: builder_mod.CardinalityRange,
+};
+
+fn applyDeclarations(
+    alloc: Allocator,
+    parsed: ParsedDimacs,
+    hierarchy: *std.StringHashMap(HInfo),
+    out: *std.ArrayList(builder_mod.CardinalityGroup),
+) !void {
+    for (parsed.declarations) |d| {
+        const info = hierarchy.getPtr(d.feature) orelse continue;
+        if (d.feature_type) |t| info.feature_type = t;
+        if (d.attribute) |a| try info.attributes.append(alloc, a);
+    }
+    for (parsed.groups) |g| {
+        const parent = parsed.id_to_name.get(g.parent).?;
+        var group = builder_mod.CardinalityGroup{ .parent = parent, .range = g.range };
+        for (g.members) |id| {
+            const name = parsed.id_to_name.get(id).?;
+            if (isPlainOptionalChild(hierarchy, parent, name)) try group.members.append(alloc, name);
+        }
+        if (group.members.items.len != g.members.len) {
+            std.debug.print("Warning: any2uvl: a group cardinality below '{s}' does not fit the recovered hierarchy and is dropped\n", .{parent});
+            continue;
+        }
+        try out.append(alloc, group);
+    }
+}
+
+fn isPlainOptionalChild(hierarchy: *const std.StringHashMap(HInfo), parent: []const u8, name: []const u8) bool {
+    const info = hierarchy.get(parent) orelse return false;
+    for (info.groups.items) |g| {
+        if (g.kind != .or_group and g.kind != .xor_group) continue;
+        for (g.members.items) |m| {
+            if (std.mem.eql(u8, m, name)) return false;
+        }
+    }
+    for (info.children.items) |c| {
+        if (std.mem.eql(u8, c.name, name)) return c.kind == .optional;
+    }
+    return false;
+}
 
 pub const ParseDimacsError = error{ OutOfMemory, NoHeader };
 
-/// Parses `c <id> <name>` comments (quoting bare multi-word names for
-/// third-party DIMACS files), the `p cnf <nv> <nc>` header's variable
-/// count, and clauses (each sorted by abs value). Also synthesizes a
-/// placeholder name ("F<id>") for every variable id in `[1, nv]` that has
-/// no `c <id> <name>` comment -- `nv` here is the max of the header's
-/// declared count and every id actually seen (in a comment or a clause
-/// literal), since a hand-written or third-party DIMACS file's header can
-/// undercount its variable count. This guarantees every variable the file
-/// could possibly reference has a name, so a fully free/unconstrained
-/// variable (no clause, no comment) is never silently invisible to the
-/// caller, and no variable-without-a-comment ever causes an `id_to_name`
-/// lookup to fail downstream.
-///
-/// A `p` line must be present at all -- its absence means this isn't a
-/// DIMACS file (e.g. it's UVL or SMT-LIB text), and returns `NoHeader`
-/// rather than silently parsing whatever numeric-looking lines it finds.
+/// Parses the `c <id> <name>` comments (bare multi-word names are quoted),
+/// the `p cnf <nv> <nc>` header and the clauses, each sorted by absolute
+/// value. A variable without a comment gets the name `F<id>`. `nv` is the
+/// larger of the declared count and every id seen, as headers can undercount.
+/// A missing `p` line means the input is not DIMACS and gives `NoHeader`.
 pub fn parseDimacs(alloc: Allocator, text: []const u8) ParseDimacsError!ParsedDimacs {
     var id_to_name = std.AutoHashMap(i32, []const u8).init(alloc);
     var name_to_id = std.StringHashMap(i32).init(alloc);
@@ -520,6 +563,89 @@ fn hasLeftoverPredecessor(id: i32, ids: *const std.AutoHashMap(i32, void), paren
     return false;
 }
 
+const GroupOwnership = struct {
+    parents2childs: std.AutoHashMap(i32, std.ArrayList(ChildRef)),
+    groups: std.AutoHashMap(i32, std.ArrayList(i32)),
+};
+
+/// Resolves each feature to at most one owner across the plain
+/// mandatory/optional edges of `parents` and the raw `groups`.
+/// `graph.groups` is found by clause patterns per candidate parent, so
+/// overlapping clauses such as `P1 => A|B|C|D` and `P2 => A|B|C|E` both claim
+/// `A`. A group member can also be the mandatory or optional child that
+/// `findDepths` chose under another parent. Left alone, `buildHierarchy`
+/// would list such a feature under every one of them.
+///
+/// A `.mandatory` edge (a verified biconditional) stays, as it is the
+/// stronger signal. Everything else competes by `findDepths` priority (group
+/// over optional), then by the shallowest candidate parent, then by the
+/// smallest parent id.
+fn resolveOwnership(alloc: Allocator, parents: *const std.AutoHashMap(i32, ParentInfo), raw_groups: *const std.AutoHashMap(i32, std.ArrayList(i32)), depths: *const std.AutoHashMap(i32, i32)) !GroupOwnership {
+    var group_owner = std.AutoHashMap(i32, i32).init(alloc);
+    {
+        var it = raw_groups.iterator();
+        while (it.next()) |e| {
+            const p = e.key_ptr.*;
+            for (e.value_ptr.items) |m| {
+                if (parents.get(m)) |pi| {
+                    if (pi.kind == .mandatory) continue;
+                }
+                const gop = try group_owner.getOrPut(m);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = p;
+                    continue;
+                }
+                const cur = gop.value_ptr.*;
+                const cur_d = depths.get(cur) orelse std.math.maxInt(i32);
+                const p_d = depths.get(p) orelse std.math.maxInt(i32);
+                if (p_d < cur_d or (p_d == cur_d and p < cur)) gop.value_ptr.* = p;
+            }
+        }
+    }
+
+    // A group is only emitted with all of its raw members. A shrunken
+    // `P => A|B` is stronger than the real `P => A|B|C` and would reject
+    // configurations the input allows. A dropped group's clause becomes a
+    // cross-tree constraint and its remaining members become optional
+    // children of the parent.
+    var filtered_groups = std.AutoHashMap(i32, std.ArrayList(i32)).init(alloc);
+    var released = std.ArrayList(struct { parent: i32, member: i32 }).empty;
+    {
+        var it = raw_groups.iterator();
+        while (it.next()) |e| {
+            const p = e.key_ptr.*;
+            var kept = std.ArrayList(i32).empty;
+            for (e.value_ptr.items) |m| {
+                if (group_owner.get(m) == p) try kept.append(alloc, m);
+            }
+            if (kept.items.len == e.value_ptr.items.len and kept.items.len >= 2) {
+                try filtered_groups.put(p, kept);
+            } else {
+                for (kept.items) |m| try released.append(alloc, .{ .parent = p, .member = m });
+            }
+        }
+    }
+
+    var parents2childs = std.AutoHashMap(i32, std.ArrayList(ChildRef)).init(alloc);
+    {
+        var it = parents.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.kind == .group) continue;
+            if (group_owner.contains(e.key_ptr.*)) continue;
+            const gop = try parents2childs.getOrPut(e.value_ptr.parent);
+            if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(ChildRef).empty;
+            try gop.value_ptr.append(alloc, .{ .id = e.key_ptr.*, .mandatory = e.value_ptr.kind == .mandatory });
+        }
+    }
+    for (released.items) |r| {
+        const gop = try parents2childs.getOrPut(r.parent);
+        if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(ChildRef).empty;
+        try gop.value_ptr.append(alloc, .{ .id = r.member, .mandatory = false });
+    }
+
+    return .{ .parents2childs = parents2childs, .groups = filtered_groups };
+}
+
 /// Builds the HInfo tree from parents2childs/groups. Group members are
 /// also added as plain (optional) children, matching a real UVL group's
 /// CNF encoding where each member gets its own "member => parent" edge in
@@ -527,15 +653,10 @@ fn hasLeftoverPredecessor(id: i32, ids: *const std.AutoHashMap(i32, void), paren
 /// produces for a real parse. A feature's content is only built once; it
 /// can still be reached (and referenced) via more than one path.
 ///
-/// Every id in `id_to_name` is guaranteed to end up in the returned
-/// hierarchy: any id the root traversal never reaches (a fully free
-/// variable with no clauses, or one whose only path from root was broken
-/// by a subsumption-eliminated edge) is grafted directly under root as an
-/// optional child instead of being silently dropped from the recovered
-/// model. Grafting picks only the "entry points" of each leftover
-/// connected component (ids with no predecessor within the leftover set
-/// itself), so a leftover subtree is attached once at its top, not
-/// re-listed node-by-node under root.
+/// Every id in `id_to_name` ends up in the hierarchy. An id the traversal from
+/// the root does not reach (a free variable, or one whose path was cut by a
+/// subsumed edge) becomes an optional child of the root. Only the entry points
+/// of such a leftover component are attached, so its subtree stays whole.
 pub fn buildHierarchy(alloc: Allocator, root: i32, parents2childs: *const std.AutoHashMap(i32, std.ArrayList(ChildRef)), groups: *const std.AutoHashMap(i32, std.ArrayList(i32)), id_to_name: *const std.AutoHashMap(i32, []const u8), clause_set: *const ClauseSet) !BuiltHierarchy {
     var hierarchy = std.StringHashMap(HInfo).init(alloc);
     const root_name = id_to_name.get(root).?;
@@ -592,11 +713,56 @@ fn writeIndentLine(w: *std.Io.Writer, indent: usize, text: []const u8) !void {
     try w.writeByte('\n');
 }
 
+fn rangeText(alloc: Allocator, range: builder_mod.CardinalityRange) ![]const u8 {
+    if (range.max) |max| return std.fmt.allocPrint(alloc, "[{d}..{d}]", .{ range.min, max });
+    return std.fmt.allocPrint(alloc, "[{d}..*]", .{range.min});
+}
+
+/// `[Type] name [cardinality [m..n]] [{attributes}]`
+fn writeFeatureLine(
+    alloc: Allocator,
+    w: *std.Io.Writer,
+    indent: usize,
+    name: []const u8,
+    info: HInfo,
+    local_constraints: []const builder_mod.FeatureLocalConstraint,
+) !void {
+    try w.splatByteAll(' ', indent * 4);
+    if (info.feature_type) |t| try w.print("{s} ", .{t});
+    try w.writeAll(name);
+    if (info.cardinality) |range| try w.print(" cardinality {s}", .{try rangeText(alloc, range)});
+
+    var parts = std.ArrayList([]const u8).empty;
+    if (info.is_abstract) try parts.append(alloc, "abstract");
+    for (info.attributes.items) |a| {
+        try parts.append(alloc, try std.fmt.allocPrint(alloc, "{s} {s}", .{ a.key, a.value }));
+    }
+    var own = std.ArrayList([]const u8).empty;
+    for (local_constraints) |c| {
+        if (std.mem.eql(u8, c.feature, name)) try own.append(alloc, c.text);
+    }
+    if (own.items.len == 1) {
+        try parts.append(alloc, try std.fmt.allocPrint(alloc, "constraint {s}", .{own.items[0]}));
+    } else if (own.items.len > 1) {
+        const list = try std.mem.join(alloc, ", ", own.items);
+        try parts.append(alloc, try std.fmt.allocPrint(alloc, "constraints [{s}]", .{list}));
+    }
+    if (parts.items.len > 0) try w.print(" {{{s}}}", .{try std.mem.join(alloc, ", ", parts.items)});
+    try w.writeByte('\n');
+}
+
 /// Serializes the tree to UVL text: iterative, visited-guarded traversal
 /// (a feature can be cross-listed under more than one parent), excluding
 /// real OR/XOR group members from the mandatory/optional listings since
 /// the group block renders them instead.
-pub fn serializeHierarchy(alloc: Allocator, w: *std.Io.Writer, root_name: []const u8, hierarchy: *const std.StringHashMap(HInfo)) !void {
+pub fn serializeHierarchy(
+    alloc: Allocator,
+    w: *std.Io.Writer,
+    root_name: []const u8,
+    hierarchy: *const std.StringHashMap(HInfo),
+    cardinality_groups: []const builder_mod.CardinalityGroup,
+    local_constraints: []const builder_mod.FeatureLocalConstraint,
+) !void {
     try w.writeAll("features\n");
 
     var visited = std.StringHashMap(void).init(alloc);
@@ -607,8 +773,11 @@ pub fn serializeHierarchy(alloc: Allocator, w: *std.Io.Writer, root_name: []cons
         switch (frame) {
             .text => |t| try writeIndentLine(w, t.indent, t.text),
             .node => |n| {
-                try writeIndentLine(w, n.indent, n.name);
-                if (visited.contains(n.name)) continue;
+                if (visited.contains(n.name)) {
+                    try writeIndentLine(w, n.indent, n.name);
+                    continue;
+                }
+                try writeFeatureLine(alloc, w, n.indent, n.name, hierarchy.get(n.name) orelse HInfo{}, local_constraints);
                 try visited.put(n.name, {});
 
                 const info = hierarchy.get(n.name) orelse HInfo{};
@@ -620,6 +789,10 @@ pub fn serializeHierarchy(alloc: Allocator, w: *std.Io.Writer, root_name: []cons
                     try real_groups.append(alloc, g);
                     for (g.members.items) |m| try group_members.put(m, {});
                 }
+                for (cardinality_groups) |cg| {
+                    if (!std.mem.eql(u8, cg.parent, n.name)) continue;
+                    for (cg.members.items) |m| try group_members.put(m, {});
+                }
 
                 var mandatory = std.ArrayList([]const u8).empty;
                 var optional = std.ArrayList([]const u8).empty;
@@ -630,6 +803,19 @@ pub fn serializeHierarchy(alloc: Allocator, w: *std.Io.Writer, root_name: []cons
                     } else {
                         try optional.append(alloc, c.name);
                     }
+                }
+
+                var ci = cardinality_groups.len;
+                while (ci > 0) {
+                    ci -= 1;
+                    const cg = cardinality_groups[ci];
+                    if (!std.mem.eql(u8, cg.parent, n.name)) continue;
+                    var mi = cg.members.items.len;
+                    while (mi > 0) {
+                        mi -= 1;
+                        try stack.append(alloc, .{ .node = .{ .name = cg.members.items[mi], .indent = n.indent + 2 } });
+                    }
+                    try stack.append(alloc, .{ .text = .{ .indent = n.indent + 1, .text = try rangeText(alloc, cg.range) } });
                 }
 
                 var gi = real_groups.items.len;
@@ -1238,26 +1424,43 @@ pub fn recover(scratch_alloc: Allocator, out_alloc: Allocator, dimacs: []const u
     return recoverFromParsed(scratch_alloc, out_alloc, parsed, optimize, by_name, &.{});
 }
 
-/// Core of `recover()`, taking an already-parsed clause set instead of
-/// raw DIMACS text -- lets any front end that can produce a `ParsedDimacs`
-/// shape (feature ids/names + `[]const i32` clauses) reuse the entire
-/// hierarchy-recovery pipeline below unchanged. Used by `recover()` itself
-/// (DIMACS) and by `smtlib.recoverFromSmt` (SMT-LIB 2), which flattens the
-/// input's Boolean-only asserts into clauses the same way and passes
-/// anything it can't flatten (an Int/String/`ite`-involving assert) as
-/// `extra_constraints` -- raw UVL constraint-syntax text lines appended to
-/// the output verbatim, after the CNF-derived residual CTCs, the same
-/// "never silently drop it" policy `uvl2uvl` uses for content it can't
-/// judge.
+/// The clauses, each once and with its literals sorted by absolute value, as
+/// the recovery expects. `uvl2smt` output repeats a clause that the hierarchy
+/// and a constraint both state, and its literals are in the order of the
+/// formula.
+fn withoutDuplicates(alloc: Allocator, clauses: []const []i32) !std.ArrayList([]i32) {
+    var seen = std.StringHashMap(void).init(alloc);
+    var unique = std.ArrayList([]i32).empty;
+    for (clauses) |c| {
+        const key = try alloc.dupe(i32, c);
+        std.mem.sort(i32, key, {}, struct {
+            fn less(_: void, a: i32, b: i32) bool {
+                const x = @abs(a);
+                const y = @abs(b);
+                return if (x == y) a < b else x < y;
+            }
+        }.less);
+        const gop = try seen.getOrPut(std.mem.sliceAsBytes(key));
+        if (!gop.found_existing) try unique.append(alloc, key);
+    }
+    return unique;
+}
+
+/// The core of `recover()` for an already parsed clause set. Also used by
+/// `smtlib.recoverFromSmt`, which passes the asserts it cannot flatten into
+/// clauses as `extra_constraints`: UVL constraint text that is appended to
+/// the output as written, after the residual cross-tree constraints.
 pub fn recoverFromParsed(
     scratch_alloc: Allocator,
     out_alloc: Allocator,
-    parsed: ParsedDimacs,
+    parsed_in: ParsedDimacs,
     optimize: bool,
     by_name: bool,
     extra_constraints: []const []const u8,
 ) ![]const u8 {
     const alloc = scratch_alloc;
+    var parsed = parsed_in;
+    parsed.clauses = try withoutDuplicates(alloc, parsed_in.clauses.items);
     var graph = try buildGraph(alloc, parsed.clauses.items);
 
     // A unit clause can be negative ("this feature must be unselected"),
@@ -1279,20 +1482,11 @@ pub fn recoverFromParsed(
         }
     }
 
-    var parents2childs = std.AutoHashMap(i32, std.ArrayList(ChildRef)).init(alloc);
-    {
-        var it = parents.iterator();
-        while (it.next()) |e| {
-            if (e.value_ptr.kind == .group) continue;
-            const gop = try parents2childs.getOrPut(e.value_ptr.parent);
-            if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(ChildRef).empty;
-            try gop.value_ptr.append(alloc, .{ .id = e.key_ptr.*, .mandatory = e.value_ptr.kind == .mandatory });
-        }
-    }
-
     var clause_set = try buildClauseSet(alloc, parsed.clauses.items);
 
-    var built = try buildHierarchy(alloc, root, &parents2childs, &graph.groups, &parsed.id_to_name, &clause_set);
+    var ownership = try resolveOwnership(alloc, &parents, &graph.groups, &fd.depths);
+
+    var built = try buildHierarchy(alloc, root, &ownership.parents2childs, &ownership.groups, &parsed.id_to_name, &clause_set);
 
     const hier_clauses = try computeHierClauses(alloc, &built.hierarchy, built.root_name, &parsed.name_to_id);
     var hier_set = try buildClauseSet(alloc, hier_clauses.items);
@@ -1304,7 +1498,9 @@ pub fn recoverFromParsed(
 
     var aw = std.Io.Writer.Allocating.init(out_alloc);
     defer aw.deinit();
-    try serializeHierarchy(alloc, &aw.writer, built.root_name, &built.hierarchy);
+    var card_groups = std.ArrayList(builder_mod.CardinalityGroup).empty;
+    try applyDeclarations(alloc, parsed, &built.hierarchy, &card_groups);
+    try serializeHierarchy(alloc, &aw.writer, built.root_name, &built.hierarchy, card_groups.items, &.{});
 
     var ctc_clauses = std.ArrayList([]const i32).empty;
     for (parsed.clauses.items) |c| {

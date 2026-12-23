@@ -3,11 +3,11 @@ Custom build hook for the Zig backend.
 
 Static metadata (name, dependencies, ...) all stays in pyproject.toml;
 this file exists only to compile parser/ (the Zig
-uvl2cnf/uvl2uvl/uvl2smt/any2uvl binaries + libuvlparser shared library) during `pip
+uvl2cnf/uvl2uvl/uvl2smt/any2uvl/uvl2old binaries + libuvlparser shared library) during `pip
 install`/`build`, the same way python-sat's own setup.py compiles its
 bundled SAT solvers before the standard build runs (a custom `build`
 command subclass, hooked in via `cmdclass`, that does the native compile
-step and then calls the normal build) -- so uvl2cnf/uvl2uvl/uvl2smt/any2uvl end up on PATH
+step and then calls the normal build) -- so uvl2cnf/uvl2uvl/uvl2smt/any2uvl/uvl2old end up on PATH
 as real installed scripts without a separate manual `zig build` step.
 The same hook is applied to `editable_wheel` (`pip install -e .`), which
 bypasses the `build` command entirely and needs it separately.
@@ -36,14 +36,12 @@ _EXE_SUFFIX = ".exe" if platform.system() == "Windows" else ""
 # regardless of the caller's cwd.
 ZIG_BINS = [
     os.path.join(PARSER_DIR, "zig-out", "bin", name + _EXE_SUFFIX)
-    for name in ("uvl2cnf", "uvl2uvl", "uvl2smt", "any2uvl")
+    for name in ("uvl2cnf", "uvl2uvl", "uvl2smt", "any2uvl", "uvl2old")
 ]
 
-# Where uvllang/_zig.py looks first for the compiled shared library inside
-# an installed (non-editable) package -- see its own module docstring.
-# build_zig() copies zig-out's .so/.dylib/.dll here so package_data (see
-# pyproject.toml) actually bundles it into the wheel; without a real file
-# here at build time, package_data has nothing to collect.
+# Where uvllang/_zig.py looks first for the shared library of an installed
+# package. build_zig() copies the library here so that package_data (see
+# pyproject.toml) bundles it into the wheel.
 _LIB_BUNDLE_DIR = os.path.join("uvllang", "_zig_libs")
 
 # Set to "1" by pyodide-build inside its build environment (the standard
@@ -52,19 +50,24 @@ _LIB_BUNDLE_DIR = os.path.join("uvllang", "_zig_libs")
 _PYODIDE = os.environ.get("PYODIDE") == "1"
 
 
-def _emscripten_sysroot():
-    """Locates emscripten's sysroot via em-config, needed by `zig build`'s
-    `--sysroot` for the wasm32-emscripten target.
+def _emscripten_tools():
+    """Locates emscripten's sysroot (for `zig build`'s `--sysroot`) and the
+    emcc binary (for the Pyodide side-module link step, `-Demcc=`). Both
+    are taken from the same emscripten install `em-config` resolves to --
+    `pyodide build` activates its own correctly-pinned emsdk on PATH ahead
+    of any system one.
     """
-    if shutil.which("em-config") is None:
+    em_config = shutil.which("em-config")
+    if em_config is None:
         raise RuntimeError(
             "PYODIDE=1 but emscripten (em-config) is not on PATH -- "
             "pyodide-build's environment should provide it."
         )
     cache = subprocess.run(
-        ["em-config", "CACHE"], check=True, capture_output=True, text=True
+        [em_config, "CACHE"], check=True, capture_output=True, text=True
     ).stdout.strip()
-    return os.path.join(cache, "sysroot")
+    emcc = os.path.join(os.path.dirname(em_config), "emcc")
+    return os.path.join(cache, "sysroot"), emcc
 
 
 def _bundle_lib():
@@ -89,7 +92,7 @@ def build_zig():
     if shutil.which("zig") is None:
         raise RuntimeError(
             "The Zig toolchain is required to build uvllang (it compiles "
-            "the uvl2cnf/uvl2uvl/uvl2smt/any2uvl binaries and the shared library the "
+            "the uvl2cnf/uvl2uvl/uvl2smt/any2uvl/uvl2old binaries and the shared library the "
             "Python API's default backend uses). Install it from "
             "https://ziglang.org/download/ and retry."
         )
@@ -98,11 +101,16 @@ def build_zig():
         # have no meaningful subprocess model in a browser, and Zig's std
         # start code has no wasm32-emscripten entry point to build them
         # against at all (see parser/build.zig's `pyodide` option).
+        sysroot, emcc = _emscripten_tools()
         subprocess.run(
             [
-                "zig", "build", "-Dpyodide=true",
-                "--sysroot", _emscripten_sysroot(),
-                "-Doptimize=ReleaseSmall",
+                "zig",
+                "build",
+                "-Dpyodide=true",
+                "--sysroot",
+                sysroot,
+                "-Demcc=" + emcc,
+                "-Doptimize=small",
             ],
             cwd=PARSER_DIR,
             check=True,
@@ -121,11 +129,8 @@ def build_zig():
 
 # Legacy backends (uvllang.antlr4/uvllang.lark) are dead weight in a
 # Pyodide build: backend="zig" is the only one that matters there, and
-# neither is imported at module load time (UVL._backend_module() only
-# imports one on first actual use of that backend, so dropping the
-# package files themselves changes no documented behavior -- a caller
-# that explicitly requests backend="lark"/"antlr" gets the same clean
-# ImportError as if the optional dependency were simply never installed).
+# neither is imported at load time, so dropping their files only makes
+# backend="lark"/"antlr" raise the usual ImportError.
 _LEGACY_BACKEND_PACKAGES = ("antlr4", "lark")
 
 
@@ -136,7 +141,7 @@ def _exclude_legacy_backends(build_lib):
 
 class build(_build):
     """Compiles parser/ before the standard build runs, so `scripts=`
-    below finds real uvl2cnf/uvl2uvl/uvl2smt/any2uvl binaries to install by the time
+    below finds real uvl2cnf/uvl2uvl/uvl2smt/any2uvl/uvl2old binaries to install by the time
     they're needed, and package_data (pyproject.toml) finds a real shared
     library under uvllang/_zig_libs/ (build_zig() -> _bundle_lib()) to
     include in the wheel. Under Pyodide (PYODIDE=1), no scripts are
@@ -202,7 +207,7 @@ try:
         def get_tag(self):
             _, _, plat = super().get_tag()
             if plat.startswith("linux_"):
-                plat = "manylinux2014_" + plat[len("linux_"):]
+                plat = "manylinux2014_" + plat[len("linux_") :]
             return "py3", "none", plat
 
 except ImportError:
@@ -212,7 +217,7 @@ except ImportError:
 class build_scripts(distutils.command.build_scripts.build_scripts):
     """The base copy_scripts() assumes every entry in scripts= is a text
     script, and shebang-patches it by tokenize.open()-ing it looking for a
-    `#!` line -- which raises on our compiled uvl2cnf/uvl2uvl/uvl2smt/any2uvl binaries
+    `#!` line -- which raises on our compiled uvl2cnf/uvl2uvl/uvl2smt/any2uvl/uvl2old binaries
     (arbitrary bytes, not text). They need no shebang: they're already
     native executables, so just copy + chmod them verbatim instead.
     """

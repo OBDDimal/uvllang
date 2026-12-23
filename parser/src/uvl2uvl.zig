@@ -23,6 +23,7 @@ fn usage(t: term.Style) void {
     , .{});
     t.option("-v, --verbose", 17, "print feature/constraint counts");
     t.option("-h, --help", 17, "show this help");
+    t.option("--version", 17, "prints the version");
     std.debug.print(
         \\
         \\A constraint is dropped only when it is entirely subsumed:
@@ -74,6 +75,9 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             usage(t);
             return 0;
+        } else if (std.mem.eql(u8, arg, "--version")) {
+            term.printVersion("uvl2uvl");
+            return 0;
         } else if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--verbose")) {
             verbose = true;
         } else if (in_path == null) {
@@ -102,12 +106,12 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     const tokens = lexer.tokenize(alloc, source) catch |err| {
-        t.err("lex failure: {t}", .{err});
+        t.err("lex failure: {t}{f}", .{ err, lexer.Near{ .err = err } });
         return 1;
     };
 
     const result = parser.parseModel(alloc, tokens) catch |err| {
-        t.err("parse failure: {t}", .{err});
+        t.err("parse failure: {t}{f}", .{ err, lexer.Near{ .err = err } });
         return 1;
     };
 
@@ -119,26 +123,6 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (verbose) {
         t.stat("Parsed {d} feature(s), {d} constraint(s)", .{ b.features.count(), result.constraints.len });
-    }
-
-    // Same Tier 1/3 non-Boolean-construct warnings uvl2cnf prints: these
-    // constructs are lost (Tier 1) or ignored (Tier 3) when the hierarchy
-    // is round-tripped through Builder.hierarchy today, regardless of this
-    // tool -- see README.md#non-boolean-constructs.
-    if (b.cardinality_group_count > 0) {
-        t.warn("{d} group(s) use a cardinality range ([i..j]); it is not preserved in the output", .{b.cardinality_group_count});
-    }
-    if (b.constraint_attribute_count > 0) {
-        t.warn("{d} feature-local `constraint`/`constraints` attribute(s) were dropped, not converted", .{b.constraint_attribute_count});
-    }
-    if (b.cardinality_feature_count > 0) {
-        t.warn("{d} feature(s) use a clone cardinality range ([i..j]); it is not preserved in the output", .{b.cardinality_feature_count});
-    }
-    if (b.typed_feature_count > 0) {
-        t.info("{d} feature(s) declare a non-Boolean type; preserved as feature attributes are not re-emitted", .{b.typed_feature_count});
-    }
-    if (b.attributed_feature_count > 0) {
-        t.info("{d} feature(s) carry value attributes; these are not re-emitted", .{b.attributed_feature_count});
     }
 
     var ids = try cnf.assignIds(alloc, &b.features);
@@ -216,7 +200,9 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (simplified.unsat) {
         t.warn("formula is UNSAT (constraints are contradictory); skipping redundancy reduction, writing all constraints unchanged", .{});
-    } else {
+    } else if (b.cardinality_feature_count == 0) {
+        // With clones a constraint applies per instance, which the clauses
+        // above do not show: nothing is dropped then.
         var survived = std.AutoHashMap(usize, void).init(alloc);
         for (simplified.tags) |tag| {
             if (tag != hierarchy_tag) try survived.put(tag, {});
@@ -235,7 +221,7 @@ pub fn main(init: std.process.Init) !u8 {
     var writer = out_file.writer(io, &buf);
     const w = &writer.interface;
 
-    try recovery.serializeHierarchy(alloc, w, root_name, &b.hierarchy);
+    try recovery.serializeHierarchy(alloc, w, root_name, &b.hierarchy, b.cardinality_groups.items, b.feature_local_constraints.items);
 
     var kept: usize = 0;
     var first = true;

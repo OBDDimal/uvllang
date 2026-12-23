@@ -22,6 +22,7 @@
 //! for the small slice of content this can't represent.
 
 const std = @import("std");
+const builder_mod = @import("builder");
 const Allocator = std.mem.Allocator;
 const recovery = @import("recovery");
 const constraint = @import("constraint");
@@ -164,9 +165,13 @@ fn isPureBoolean(e: SExpr, bool_names: *const std.StringHashMap(void)) bool {
             if (std.mem.eql(u8, head, "not") and items.len == 2) {
                 return isPureBoolean(items[1], bool_names);
             }
-            if ((std.mem.eql(u8, head, "and") or std.mem.eql(u8, head, "or") or
-                std.mem.eql(u8, head, "=>") or std.mem.eql(u8, head, "=")) and items.len == 3)
-            {
+            if ((std.mem.eql(u8, head, "and") or std.mem.eql(u8, head, "or")) and items.len >= 3) {
+                for (items[1..]) |item| {
+                    if (!isPureBoolean(item, bool_names)) return false;
+                }
+                return true;
+            }
+            if ((std.mem.eql(u8, head, "=>") or std.mem.eql(u8, head, "=")) and items.len == 3) {
                 return isPureBoolean(items[1], bool_names) and isPureBoolean(items[2], bool_names);
             }
             return false;
@@ -190,7 +195,14 @@ fn sexprToNode(alloc: Allocator, e: SExpr) !*constraint.Node {
                 return n;
             }
             const a = try sexprToNode(alloc, items[1]);
-            const b = try sexprToNode(alloc, items[2]);
+            var b = try sexprToNode(alloc, items[2]);
+            // `and`/`or` take any number of arguments.
+            for (items[3..]) |item| {
+                const joined = try alloc.create(constraint.Node);
+                const next = try sexprToNode(alloc, item);
+                joined.* = if (std.mem.eql(u8, head, "and")) .{ .and_ = .{ b, next } } else .{ .or_ = .{ b, next } };
+                b = joined;
+            }
             const n = try alloc.create(constraint.Node);
             if (std.mem.eql(u8, head, "and")) {
                 n.* = .{ .and_ = .{ a, b } };
@@ -208,12 +220,10 @@ fn sexprToNode(alloc: Allocator, e: SExpr) !*constraint.Node {
 
 const UvlError = error{Unsupported} || Allocator.Error;
 
-/// Best-effort conversion of a non-pure-boolean SMT-LIB expression back
-/// into UVL constraint syntax, for the fixed set of operators the writer
-/// itself ever produces outside an aggregate expansion. Returns
-/// `error.Unsupported` for anything else (`ite`, `to_int`, `str.len`,
-/// `str.++`, ...) -- there is no UVL syntax for these, so the caller
-/// drops the whole containing assert rather than emit invalid UVL.
+/// Converts a non-Boolean SMT-LIB expression back to UVL constraint syntax
+/// for the operators the writer produces outside aggregate expansions. Gives
+/// `error.Unsupported` for anything else (`ite`, `to_int`, `str.len`, ...), and
+/// the caller then drops the whole assert.
 const InfixOp = struct { smt: []const u8, uvl: []const u8 };
 
 /// SMT-LIB operator -> UVL infix text, for every n-ary operator the
@@ -274,6 +284,192 @@ fn sexprToUvl(alloc: Allocator, e: SExpr) UvlError![]const u8 {
     }
 }
 
+const Const = struct { name: []const u8, sort: []const u8 };
+
+fn declaredConst(form: SExpr) ?Const {
+    if (form != .list or form.list.len != 3) return null;
+    if (form.list[0] != .atom or !std.mem.eql(u8, form.list[0].atom, "declare-const")) return null;
+    if (form.list[1] != .atom or form.list[2] != .atom) return null;
+    return .{ .name = form.list[1].atom, .sort = form.list[2].atom };
+}
+
+fn isHead(e: SExpr, head: []const u8, len: usize) bool {
+    return e == .list and e.list.len == len and e.list[0] == .atom and std.mem.eql(u8, e.list[0].atom, head);
+}
+
+/// `(= Feature.attr literal)`: an attribute of a feature.
+fn attributeValue(alloc: Allocator, body: SExpr, features: *const std.StringHashMap(i32)) !?recovery.Declaration {
+    if (!isHead(body, "=", 3) or body.list[1] != .atom) return null;
+    const name = stripPipe(body.list[1].atom);
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+    const feature = try toUvlName(alloc, name[0..dot]);
+    if (!features.contains(feature)) return null;
+    const rhs = body.list[2];
+    const value = switch (rhs) {
+        .atom => |a| blk: {
+            if (a.len >= 2 and a[0] == '"') break :blk try std.fmt.allocPrint(alloc, "'{s}'", .{a[1 .. a.len - 1]});
+            const literal = std.mem.eql(u8, a, "true") or std.mem.eql(u8, a, "false") or
+                (a.len > 0 and std.ascii.isDigit(a[0]));
+            if (!literal) return null;
+            break :blk a;
+        },
+        .list => blk: {
+            if (!isHead(rhs, "-", 2) or rhs.list[1] != .atom) return null;
+            break :blk try std.fmt.allocPrint(alloc, "-{s}", .{rhs.list[1].atom});
+        },
+    };
+    return .{ .feature = feature, .attribute = .{ .key = try toUvlName(alloc, name[dot + 1 ..]), .value = value } };
+}
+
+/// One side of a group cardinality too large to enumerate.
+const SumBound = struct { parent: ?i32, members: []const i32, min: ?u32 = null, max: ?u32 = null };
+
+/// `(+ 0 0 (ite m 1 0) ...)`
+fn countedMembers(alloc: Allocator, e: SExpr, features: *const std.StringHashMap(i32)) !?[]const i32 {
+    if (e != .list or e.list.len < 4 or e.list[0] != .atom or !std.mem.eql(u8, e.list[0].atom, "+")) return null;
+    var out = std.ArrayList(i32).empty;
+    for (e.list[3..]) |term| {
+        if (!isHead(term, "ite", 4) or term.list[1] != .atom) return null;
+        try out.append(alloc, features.get(try toUvlName(alloc, term.list[1].atom)) orelse return null);
+    }
+    return out.items;
+}
+
+/// `(=> parent (>= count k))` or `(<= count k)`.
+fn sumBound(alloc: Allocator, body: SExpr, features: *const std.StringHashMap(i32)) !?SumBound {
+    if (isHead(body, "<=", 3) and body.list[2] == .atom) {
+        const members = try countedMembers(alloc, body.list[1], features) orelse return null;
+        const max = std.fmt.parseInt(u32, body.list[2].atom, 10) catch return null;
+        return .{ .parent = null, .members = members, .max = max };
+    }
+    if (!isHead(body, "=>", 3) or body.list[1] != .atom or !isHead(body.list[2], ">=", 3)) return null;
+    const count = body.list[2];
+    if (count.list[2] != .atom) return null;
+    const members = try countedMembers(alloc, count.list[1], features) orelse return null;
+    const min = std.fmt.parseInt(u32, count.list[2].atom, 10) catch return null;
+    const parent = features.get(try toUvlName(alloc, body.list[1].atom)) orelse return null;
+    return .{ .parent = parent, .members = members, .min = min };
+}
+
+fn choose(n: usize, r: usize) usize {
+    var result: usize = 1;
+    for (0..@min(r, n - r)) |i| result = result * (n - i) / (i + 1);
+    return result;
+}
+
+/// The bound that was small enough to be enumerated: the clauses over
+/// exactly `members` (plus `-parent` for a lower bound), all of one size.
+/// Removes them and returns their size.
+fn takeEnumerated(
+    members: *const std.AutoHashMap(i32, void),
+    clauses: *std.ArrayList([]i32),
+    positive: bool,
+    parent: *?i32,
+) !?usize {
+    var size: usize = 0;
+    var found: usize = 0;
+    var owner: ?i32 = parent.*;
+    var matches: [2]usize = .{ 0, 0 };
+    for (0..2) |pass| {
+        var kept: usize = 0;
+        for (clauses.items) |clause| {
+            var others: usize = 0;
+            var inside: usize = 0;
+            var other: i32 = 0;
+            for (clause) |lit| {
+                const member = if (positive) lit > 0 else lit < 0;
+                if (member and members.contains(@intCast(@abs(lit)))) {
+                    inside += 1;
+                } else {
+                    others += 1;
+                    other = lit;
+                }
+            }
+            const is_match = if (positive)
+                inside > 0 and others == 1 and other < 0 and (owner == null or owner.? == -other)
+            else
+                inside > 1 and others == 0;
+            if (pass == 0) {
+                if (is_match and (size == 0 or size == inside)) {
+                    size = inside;
+                    if (positive) owner = -other;
+                    found += 1;
+                }
+            } else if (is_match and inside == size) {
+                matches[1] += 1;
+                continue;
+            }
+            clauses.items[kept] = clause;
+            kept += 1;
+        }
+        if (pass == 0) {
+            if (size == 0 or found != choose(members.count(), size)) return null;
+        } else {
+            clauses.shrinkRetainingCapacity(kept);
+        }
+    }
+    parent.* = owner;
+    return size;
+}
+
+fn hasClause(clauses: []const []i32, a: i32, b: i32) bool {
+    for (clauses) |c| {
+        if (c.len == 2 and ((c[0] == a and c[1] == b) or (c[0] == b and c[1] == a))) return true;
+    }
+    return false;
+}
+
+fn groupsFromSums(alloc: Allocator, sums: []const SumBound, clauses: *std.ArrayList([]i32)) ![]const recovery.GroupBounds {
+    var merged = std.ArrayList(SumBound).empty;
+    outer: for (sums) |s| {
+        for (merged.items) |*m| {
+            if (!std.mem.eql(i32, m.members, s.members)) continue;
+            if (s.parent) |p| m.parent = p;
+            if (s.min) |v| m.min = v;
+            if (s.max) |v| m.max = v;
+            continue :outer;
+        }
+        try merged.append(alloc, s);
+    }
+
+    var out = std.ArrayList(recovery.GroupBounds).empty;
+    for (merged.items) |g| {
+        var members = std.AutoHashMap(i32, void).init(alloc);
+        for (g.members) |m| try members.put(m, {});
+        var parent = g.parent;
+        var min = g.min;
+        var max = g.max;
+        const n: u32 = @intCast(g.members.len);
+        if (min == null) {
+            if (try takeEnumerated(&members, clauses, true, &parent)) |size| min = n - @as(u32, @intCast(size)) + 1;
+        }
+        if (max == null) {
+            if (try takeEnumerated(&members, clauses, false, &parent)) |size| max = @as(u32, @intCast(size)) - 1;
+        }
+        // Without a lower bound, the parent is what every member implies.
+        if (parent == null) {
+            for (clauses.items) |c| {
+                if (c.len != 2) continue;
+                const first = -g.members[0];
+                const candidate = if (c[0] == first) c[1] else if (c[1] == first) c[0] else continue;
+                if (candidate <= 0) continue;
+                for (g.members) |m| {
+                    if (!hasClause(clauses.items, -m, candidate)) break;
+                } else {
+                    parent = candidate;
+                    break;
+                }
+            }
+        }
+        const p = parent orelse {
+            std.debug.print("Warning: any2uvl: dropping a group cardinality without a common parent\n", .{});
+            continue;
+        };
+        try out.append(alloc, .{ .parent = p, .members = g.members, .range = .{ .min = min orelse 0, .max = max orelse n } });
+    }
+    return out.items;
+}
+
 pub const ParsedSmt = struct {
     parsed: ParsedDimacs,
     extra_constraints: [][]const u8,
@@ -297,6 +493,8 @@ pub fn parseSmt(alloc: Allocator, text: []const u8) !ParsedSmt {
         if (form.list[1] != .atom or form.list[2] != .atom) continue;
         if (!std.mem.eql(u8, form.list[2].atom, "Bool")) continue;
         const raw_name = form.list[1].atom;
+        // A dotted Bool const is a boolean attribute, not a feature.
+        if (std.mem.indexOfScalar(u8, raw_name, '.') != null) continue;
         const uvl_name = try toUvlName(alloc, raw_name);
         try id_to_name.put(next_id, uvl_name);
         try name_to_id.put(uvl_name, next_id);
@@ -304,20 +502,38 @@ pub fn parseSmt(alloc: Allocator, text: []const u8) !ParsedSmt {
         next_id += 1;
     }
 
-    // A valid model (the dialect uvl2smt writes) declares at least one
-    // Bool const -- the SMT-LIB analogue of UVL's "at least one feature"
-    // and DIMACS's "at least a `p` line": rejects non-SMT-LIB-feature-model
-    // input (e.g. plain UVL or DIMACS text) instead of silently recovering
-    // an empty model.
+    // A model declares at least one Bool constant. This rejects input that is
+    // not SMT-LIB (UVL or DIMACS text) instead of returning an empty model.
     if (next_id == 1) return error.NoFeatures;
 
     var clauses = std.ArrayList([]i32).empty;
     var extra = std.ArrayList([]const u8).empty;
+    var declarations = std.ArrayList(recovery.Declaration).empty;
+    var sums = std.ArrayList(SumBound).empty;
+
+    // Typed features declare their value as `name_val`.
+    for (top) |form| {
+        const d = declaredConst(form) orelse continue;
+        if (!std.mem.endsWith(u8, stripPipe(d.name), "_val")) continue;
+        const owner = stripValSuffix(stripPipe(d.name));
+        const uvl_owner = try toUvlName(alloc, owner);
+        if (!name_to_id.contains(uvl_owner)) continue;
+        const t: []const u8 = if (std.mem.eql(u8, d.sort, "Int")) "Integer" else d.sort;
+        try declarations.append(alloc, .{ .feature = uvl_owner, .feature_type = t });
+    }
 
     for (top) |form| {
         if (form != .list or form.list.len != 2) continue;
         if (form.list[0] != .atom or !std.mem.eql(u8, form.list[0].atom, "assert")) continue;
         const body = form.list[1];
+        if (try attributeValue(alloc, body, &name_to_id)) |declaration| {
+            try declarations.append(alloc, declaration);
+            continue;
+        }
+        if (try sumBound(alloc, body, &name_to_id)) |bound| {
+            try sums.append(alloc, bound);
+            continue;
+        }
         if (isPureBoolean(body, &bool_names)) {
             const node = try sexprToNode(alloc, body);
             const node_clauses = constraint.generateClauses(alloc, &name_to_id, node) catch |err| switch (err) {
@@ -340,8 +556,10 @@ pub fn parseSmt(alloc: Allocator, text: []const u8) !ParsedSmt {
         }
     }
 
+    const groups = try groupsFromSums(alloc, sums.items, &clauses);
+
     return .{
-        .parsed = .{ .id_to_name = id_to_name, .name_to_id = name_to_id, .clauses = clauses },
+        .parsed = .{ .id_to_name = id_to_name, .name_to_id = name_to_id, .clauses = clauses, .declarations = declarations.items, .groups = groups },
         .extra_constraints = try extra.toOwnedSlice(alloc),
     };
 }
@@ -402,7 +620,7 @@ test "hierarchy recovered from SMT-LIB round-trips through recoverFromParsed" {
     try std.testing.expect(std.mem.indexOf(u8, out, "A") != null);
 }
 
-test "non-boolean assert becomes a residual constraint, not lost" {
+test "an attribute value assert becomes the attribute again" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -416,8 +634,7 @@ test "non-boolean assert becomes a residual constraint, not lost" {
         \\
     ;
     const out = try recoverFromSmt(alloc, alloc, smt, false, false);
-    try std.testing.expect(std.mem.indexOf(u8, out, "constraints") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "Root.Power == 10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Root {Power 10}") != null);
 }
 
 test "an unsupported ite-involving assert is dropped, not emitted as invalid UVL" {

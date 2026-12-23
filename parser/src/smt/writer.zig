@@ -6,7 +6,10 @@
 //! boolean/arithmetic constraint asserts, `check-sat`/`get-model`.
 //!
 //! Notable behavior:
-//!   - the 2-arg scoped aggregate form (`sum(Feature, Attr)`) restricts
+//!   - group cardinality is asserted as enumerated Boolean clauses, or as
+//!     a sum of `ite`s once that would exceed `max_enumerated` clauses;
+//!   - feature cardinality is rewritten beforehand (parse/expand.zig);
+//!   - the 2-arg scoped aggregate form (`sum(Attr, Feature)`) restricts
 //!     the aggregation to `Feature` and its descendants;
 //!   - `floor`/`ceil` are implemented via `to_int`;
 //!   - typed non-Boolean features (`Integer`/`Real`, not just `String`)
@@ -29,23 +32,6 @@ const constraint = @import("constraint");
 const parser = @import("parser");
 const Builder = builder_mod.Builder;
 
-fn isOptional(b: *const Builder, name: []const u8) bool {
-    if (b.root) |r| {
-        if (std.mem.eql(u8, r, name)) return false;
-    }
-    if (b.hierarchy.get(name)) |info| {
-        if (info.parent) |p| {
-            if (b.hierarchy.get(p)) |pinfo| {
-                for (pinfo.children.items) |edge| {
-                    if (std.mem.eql(u8, edge.name, name)) return edge.kind == .optional;
-                }
-            }
-        }
-    }
-    // No matching child edge found -- unreachable for a well-formed tree.
-    return false;
-}
-
 /// Returns the SMT-LIB sort a feature's declared UVL type needs a value
 /// companion const for -- "Boolean" (or untyped) needs none, since the
 /// feature's own selection variable already *is* its value.
@@ -57,13 +43,22 @@ fn valueSort(feature_type: ?[]const u8) ?[]const u8 {
     return null;
 }
 
+fn isBoolLiteral(value: []const u8) bool {
+    return std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "false");
+}
+
+/// Nested attribute values have no SMT-LIB counterpart (and
+/// cannot be used in a constraint), so they are not written.
+fn isScalarValue(value: []const u8) bool {
+    return value.len > 0 and value[0] != '[' and value[0] != '{';
+}
+
 /// Infers the SMT-LIB sort of a value-attribute's raw text: a quoted
 /// literal is a String, an unquoted one containing `.` is a Real,
-/// anything else is an Int. Best-effort -- if the same attribute key
-/// holds values of different shapes on different features (a modeling
-/// inconsistency), the first occurrence found wins the declared sort and
-/// a later mismatched assert is a genuine type error z3 will report.
+/// anything else is an Int. If one attribute key holds values of different
+/// shapes, the first one decides the sort and z3 reports the mismatch.
 fn inferValueSort(value: []const u8) []const u8 {
+    if (isBoolLiteral(value)) return "Bool";
     if (value.len > 0 and (value[0] == '\'' or value[0] == '"')) return "String";
     if (std.mem.indexOfScalar(u8, value, '.') != null) return "Real";
     return "Int";
@@ -103,18 +98,15 @@ fn writeStringLiteral(w: *std.Io.Writer, text: []const u8) !void {
     try w.writeByte('"');
 }
 
-/// Strips a UVL quote wrapper (`"..."` or `'...'`) when it spans the
-/// entire string -- the common case for a quoted feature/attribute name.
-/// A dotted composite with an embedded quoted segment (e.g.
-/// `"My Feature".attr`) doesn't start+end with the same quote character
-/// and is left as-is; `identSafe`/`emitIdent` below still handle it
-/// safely (falling back to `|...|`-quoting the whole messy string), just
-/// without stripping the inner quotes cosmetically.
-fn stripOuterQuotes(name: []const u8) []const u8 {
-    if (name.len >= 2 and (name[0] == '"' or name[0] == '\'') and name[name.len - 1] == name[0]) {
-        return name[1 .. name.len - 1];
+/// Drops the `"` quoting of UVL names, also inside a dotted
+/// `"My Feature".attr`. A quoted name cannot itself contain `"` or `.`.
+fn cleanName(alloc: Allocator, name: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, name, '"') == null) return name;
+    var out = std.ArrayList(u8).empty;
+    for (name) |c| {
+        if (c != '"') try out.append(alloc, c);
     }
-    return name;
+    return out.items;
 }
 
 fn isSymbolSafeChar(c: u8) bool {
@@ -147,98 +139,68 @@ fn emitIdent(w: *std.Io.Writer, text: []const u8) !void {
     }
 }
 
-fn writeFeatureIdent(w: *std.Io.Writer, name: []const u8) !void {
-    try emitIdent(w, stripOuterQuotes(name));
+fn writeFeatureIdent(alloc: Allocator, w: *std.Io.Writer, name: []const u8) !void {
+    try emitIdent(w, try cleanName(alloc, name));
 }
 
-/// Writes a reference to the identifier that actually carries its value
-/// in the emitted SMT: a typed feature's `_val` companion const, or the
-/// name itself for anything else (a dotted `Feature.attr` reference, or a
-/// plain untyped feature used as a fallback best-effort case).
+/// Writes the identifier that carries a value in the SMT-LIB output: the
+/// `_val` constant of a typed feature, else the name itself.
+/// How many of `features` are selected.
+fn writeCount(alloc: Allocator, w: *std.Io.Writer, features: []const []const u8) !void {
+    try w.writeAll("(+ 0 0");
+    for (features) |f| {
+        try w.writeAll(" (ite ");
+        try writeFeatureIdent(alloc, w, f);
+        try w.writeAll(" 1 0)");
+    }
+    try w.writeByte(')');
+}
+
 fn writeRef(alloc: Allocator, w: *std.Io.Writer, b: *const Builder, name: []const u8) !void {
     if (std.mem.indexOfScalar(u8, name, '.') == null) {
         if (b.hierarchy.get(name)) |info| {
             if (valueSort(info.feature_type) != null) {
-                const val_name = try std.fmt.allocPrint(alloc, "{s}_val", .{stripOuterQuotes(name)});
+                const val_name = try std.fmt.allocPrint(alloc, "{s}_val", .{try cleanName(alloc, name)});
                 try emitIdent(w, val_name);
                 return;
             }
         }
-        try writeFeatureIdent(w, name);
+        try writeFeatureIdent(alloc, w, name);
         return;
     }
     // A dotted "Feature.attr" reference: emitted as one identifier (dots
     // are symbol-safe), quoted as a whole if either side needed quoting.
-    try emitIdent(w, name);
+    try writeFeatureIdent(alloc, w, name);
 }
 
-fn descendantsOf(alloc: Allocator, b: *const Builder, root: []const u8, out: *std.ArrayList([]const u8)) !void {
-    try out.append(alloc, root);
-    if (b.hierarchy.get(root)) |info| {
-        for (info.children.items) |edge| try descendantsOf(alloc, b, edge.name, out);
-    }
-}
-
-/// Writes the `+`-folded (sum) or `+`/`+`-ratio (avg) expansion for an
-/// aggregate over `attr_name`, scoped to `scope` (and its descendants) if
-/// given, else every feature. A feature contributes its value directly if
-/// it's mandatory/root (always selected), or `(ite F F.attr 0)` if
-/// optional. Falls back to referencing every in-scope feature's
-/// (possibly-undeclared) attribute var directly if none of them actually
-/// declare the attribute.
+/// Writes the sum, or sum/count (avg), over the selected features that
+/// declare the attribute. Everything but the root is guarded by its own
+/// selection variable. A comparison on the avg of nothing is false, which
+/// parse/expand.zig asserts; the divisor is only kept away from 0.
 fn writeAggregateSumOrAvg(alloc: Allocator, w: *std.Io.Writer, b: *const Builder, agg: constraint.Aggregate) !void {
-    var scope_list = std.ArrayList([]const u8).empty;
-    const scope_features: []const []const u8 = blk: {
-        if (agg.scope) |s| {
-            try descendantsOf(alloc, b, s, &scope_list);
-            break :blk scope_list.items;
-        }
-        break :blk b.ordered_features.items;
-    };
-
-    var carriers = std.ArrayList([]const u8).empty;
-    for (scope_features) |f| {
-        if (getAttribute(b, f, agg.arg) != null) try carriers.append(alloc, f);
-    }
-    const fallback = carriers.items.len == 0;
-    const terms: []const []const u8 = if (fallback) scope_features else carriers.items;
+    const carriers = try builder_mod.aggregateCarriers(alloc, b, agg);
 
     if (agg.func == .avg) try w.writeAll("(/ ");
-    try w.writeAll("(+ ");
-    if (terms.len == 0) try w.writeAll("0");
-    for (terms) |f| {
-        const attr_ident = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ stripOuterQuotes(f), agg.arg });
-        if (fallback) {
-            try emitIdent(w, attr_ident);
-            try w.writeByte(' ');
-            continue;
-        }
-        if (isOptional(b, f)) {
-            try w.writeAll("(ite ");
-            try writeFeatureIdent(w, f);
-            try w.writeByte(' ');
-            try emitIdent(w, attr_ident);
-            try w.writeAll(" 0) ");
+    try w.writeAll(if (carriers.len == 0) "0" else "(+ 0");
+    for (carriers) |f| {
+        const attr_ident = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ f, agg.arg });
+        try w.writeByte(' ');
+        if (b.root != null and std.mem.eql(u8, b.root.?, f)) {
+            try writeFeatureIdent(alloc, w, attr_ident);
         } else {
-            try emitIdent(w, attr_ident);
+            try w.writeAll("(ite ");
+            try writeFeatureIdent(alloc, w, f);
             try w.writeByte(' ');
+            try writeFeatureIdent(alloc, w, attr_ident);
+            try w.writeAll(" 0)");
         }
     }
-    try w.writeAll(")");
+    if (carriers.len > 0) try w.writeByte(')');
 
     if (agg.func == .avg) {
-        try w.writeAll(" (+ ");
-        if (terms.len == 0) try w.writeAll("0");
-        for (terms) |f| {
-            if (isOptional(b, f)) {
-                try w.writeAll("(ite ");
-                try writeFeatureIdent(w, f);
-                try w.writeAll(" 1 0) ");
-            } else {
-                try w.writeAll("1 ");
-            }
-        }
-        try w.writeAll("))");
+        var count = std.Io.Writer.Allocating.init(alloc);
+        try writeCount(alloc, &count.writer, carriers);
+        try w.print(" (ite (= {s} 0) 1 {s}))", .{ count.written(), count.written() });
     }
 }
 
@@ -309,7 +271,17 @@ fn writeNodeBin(alloc: Allocator, w: *std.Io.Writer, b: *const Builder, op: []co
 
 fn writeNode(alloc: Allocator, w: *std.Io.Writer, b: *const Builder, n: *const constraint.Node) !void {
     switch (n.*) {
-        .lit => |name| try writeRef(alloc, w, b, name),
+        .lit => |name| {
+            // Only a Boolean attribute can stand on its own.
+            if (!b.features.contains(name)) {
+                if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| {
+                    if (getAttribute(b, name[0..dot], name[dot + 1 ..])) |value| {
+                        if (!isBoolLiteral(value)) return error.UnsupportedConstraint;
+                    }
+                }
+            }
+            try writeFeatureIdent(alloc, w, name);
+        },
         .not => |inner| {
             try w.writeAll("(not ");
             try writeNode(alloc, w, b, inner);
@@ -326,32 +298,48 @@ fn writeNode(alloc: Allocator, w: *std.Io.Writer, b: *const Builder, n: *const c
             try writeArith(alloc, w, b, cmp.rhs);
             try w.writeAll(")");
         },
-        .invalid => try w.writeAll("true"), // unreachable for a well-formed constraint
+        // A bare arithmetic term used as a Boolean.
+        .invalid => return error.UnsupportedConstraint,
     }
 }
 
-fn collectDottedFromArith(set: *std.StringHashMap(void), n: *const constraint.ArithNode) !void {
+/// Every reference must name a feature or a declared scalar attribute:
+/// anything else would be an undeclared or unconstrained symbol.
+fn checkReference(b: *const Builder, name: []const u8) !void {
+    if (b.features.contains(name)) return;
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return error.UnknownReference;
+    const value = getAttribute(b, name[0..dot], name[dot + 1 ..]) orelse return error.UnknownReference;
+    if (!isScalarValue(value)) return error.UnknownReference;
+}
+
+fn checkArithReferences(b: *const Builder, n: *const constraint.ArithNode) !void {
     switch (n.*) {
-        .ref => |name| if (std.mem.indexOfScalar(u8, name, '.') != null) try set.put(name, {}),
+        .ref => |name| try checkReference(b, name),
         .add, .sub, .mul, .div => |ab| {
-            try collectDottedFromArith(set, ab[0]);
-            try collectDottedFromArith(set, ab[1]);
+            try checkArithReferences(b, ab[0]);
+            try checkArithReferences(b, ab[1]);
         },
-        .num, .str, .aggregate => {},
+        .aggregate => |agg| switch (agg.func) {
+            .sum, .avg => if (agg.scope) |s| {
+                if (!b.features.contains(s)) return error.UnknownReference;
+            },
+            .len, .floor, .ceil => try checkReference(b, agg.arg),
+        },
+        .num, .str => {},
     }
 }
 
-fn collectDottedFromNode(set: *std.StringHashMap(void), n: *const constraint.Node) !void {
+fn checkReferences(b: *const Builder, n: *const constraint.Node) !void {
     switch (n.*) {
-        .lit => |name| if (std.mem.indexOfScalar(u8, name, '.') != null) try set.put(name, {}),
-        .not => |inner| try collectDottedFromNode(set, inner),
+        .lit => |name| try checkReference(b, name),
+        .not => |inner| try checkReferences(b, inner),
         .and_, .or_, .implies, .equiv => |ab| {
-            try collectDottedFromNode(set, ab[0]);
-            try collectDottedFromNode(set, ab[1]);
+            try checkReferences(b, ab[0]);
+            try checkReferences(b, ab[1]);
         },
         .cmp => |cmp| {
-            try collectDottedFromArith(set, cmp.lhs);
-            try collectDottedFromArith(set, cmp.rhs);
+            try checkArithReferences(b, cmp.lhs);
+            try checkArithReferences(b, cmp.rhs);
         },
         .invalid => {},
     }
@@ -362,33 +350,112 @@ fn lessThanStr(_: void, x: []const u8, y: []const u8) bool {
 }
 
 /// `(assert (=> lhs rhs))\n`.
-fn writeAssertImplies(w: *std.Io.Writer, lhs: []const u8, rhs: []const u8) !void {
+fn writeAssertImplies(alloc: Allocator, w: *std.Io.Writer, lhs: []const u8, rhs: []const u8) !void {
     try w.writeAll("(assert (=> ");
-    try writeFeatureIdent(w, lhs);
+    try writeFeatureIdent(alloc, w, lhs);
     try w.writeAll(" ");
-    try writeFeatureIdent(w, rhs);
+    try writeFeatureIdent(alloc, w, rhs);
     try w.writeAll("))\n");
 }
 
 /// `(assert (not (and a b)))\n`.
-fn writeAssertExclusion(w: *std.Io.Writer, a: []const u8, b: []const u8) !void {
+fn writeAssertExclusion(alloc: Allocator, w: *std.Io.Writer, a: []const u8, b: []const u8) !void {
     try w.writeAll("(assert (not (and ");
-    try writeFeatureIdent(w, a);
+    try writeFeatureIdent(alloc, w, a);
     try w.writeAll(" ");
-    try writeFeatureIdent(w, b);
+    try writeFeatureIdent(alloc, w, b);
     try w.writeAll(")))\n");
 }
 
 /// `(assert (=> parent (or m1 m2 ...)))\n`.
-fn writeAssertGroupOr(w: *std.Io.Writer, parent: []const u8, members: []const []const u8) !void {
+fn writeAssertGroupOr(alloc: Allocator, w: *std.Io.Writer, parent: []const u8, members: []const []const u8) !void {
     try w.writeAll("(assert (=> ");
-    try writeFeatureIdent(w, parent);
+    try writeFeatureIdent(alloc, w, parent);
     try w.writeAll(" (or");
     for (members) |m| {
         try w.writeByte(' ');
-        try writeFeatureIdent(w, m);
+        try writeFeatureIdent(alloc, w, m);
     }
     try w.writeAll(")))\n");
+}
+
+/// Largest group-cardinality enumeration before switching to a sum.
+const max_enumerated = 1000;
+
+/// C(n, r), saturating just above `max_enumerated`.
+fn binomial(n: usize, r: usize) usize {
+    var result: usize = 1;
+    for (0..@min(r, n - r)) |i| {
+        result = result * (n - i) / (i + 1);
+        if (result > max_enumerated) return max_enumerated + 1;
+    }
+    return result;
+}
+
+/// For every `subset.len`-sized subset of `items`: with a `parent`, it
+/// implies one of them; without one, they are not all selected.
+fn writeSubsets(
+    alloc: Allocator,
+    w: *std.Io.Writer,
+    parent: ?[]const u8,
+    items: []const []const u8,
+    subset: [][]const u8,
+    depth: usize,
+    start: usize,
+) !void {
+    if (depth < subset.len) {
+        for (start..items.len) |i| {
+            subset[depth] = items[i];
+            try writeSubsets(alloc, w, parent, items, subset, depth + 1, i + 1);
+        }
+        return;
+    }
+    if (parent) |p| {
+        try w.writeAll("(assert (=> ");
+        try writeFeatureIdent(alloc, w, p);
+        try w.writeByte(' ');
+    } else {
+        try w.writeAll("(assert (not ");
+    }
+    if (subset.len > 1) try w.writeAll(if (parent != null) "(or " else "(and ");
+    for (subset, 0..) |m, i| {
+        if (i > 0) try w.writeByte(' ');
+        try writeFeatureIdent(alloc, w, m);
+    }
+    if (subset.len > 1) try w.writeByte(')');
+    try w.writeAll("))\n");
+}
+
+/// `[min..max]` group: the parent implies at least `min` members, and at
+/// most `max` are ever selected.
+fn writeCardinalityGroup(alloc: Allocator, w: *std.Io.Writer, cg: builder_mod.CardinalityGroup) !void {
+    const members = cg.members.items;
+    const k = members.len;
+    if (cg.range.min > k) {
+        try w.writeAll("(assert (not ");
+        try writeFeatureIdent(alloc, w, cg.parent);
+        try w.writeAll("))\n");
+    } else if (cg.range.min > 0) {
+        const r = k - cg.range.min + 1;
+        if (binomial(k, r) <= max_enumerated) {
+            try writeSubsets(alloc, w, cg.parent, members, try alloc.alloc([]const u8, r), 0, 0);
+        } else {
+            try w.writeAll("(assert (=> ");
+            try writeFeatureIdent(alloc, w, cg.parent);
+            try w.writeAll(" (>= ");
+            try writeCount(alloc, w, members);
+            try w.print(" {d})))\n", .{cg.range.min});
+        }
+    }
+    const max = cg.range.max orelse return;
+    if (max >= k) return;
+    if (binomial(k, max + 1) <= max_enumerated) {
+        try writeSubsets(alloc, w, null, members, try alloc.alloc([]const u8, max + 1), 0, 0);
+    } else {
+        try w.writeAll("(assert (<= ");
+        try writeCount(alloc, w, members);
+        try w.print(" {d}))\n", .{max});
+    }
 }
 
 /// Writes a full SMT-LIB 2 document for the given parse result.
@@ -398,7 +465,7 @@ pub fn writeSmt(alloc: Allocator, w: *std.Io.Writer, result: *const parser.Parse
     try w.writeAll("; Feature declarations\n");
     for (b.ordered_features.items) |name| {
         try w.writeAll("(declare-const ");
-        try writeFeatureIdent(w, name);
+        try writeFeatureIdent(alloc, w, name);
         try w.writeAll(" Bool)\n");
     }
 
@@ -412,39 +479,25 @@ pub fn writeSmt(alloc: Allocator, w: *std.Io.Writer, result: *const parser.Parse
         try w.writeAll("\n; Typed-feature value declarations\n");
         for (val_features.items) |name| {
             const info = b.hierarchy.get(name).?;
-            const val_name = try std.fmt.allocPrint(alloc, "{s}_val", .{stripOuterQuotes(name)});
+            const val_name = try std.fmt.allocPrint(alloc, "{s}_val", .{try cleanName(alloc, name)});
             try w.writeAll("(declare-const ");
             try emitIdent(w, val_name);
             try w.print(" {s})\n", .{valueSort(info.feature_type).?});
         }
     }
 
-    // Attribute vars: every dotted reference any constraint uses, unioned
-    // with every feature-declared value attribute (whether referenced or
-    // not). Sort is inferred per attribute from the first declared value
+    for (result.constraints) |c| try checkReferences(b, c.full);
+    for (b.feature_local_constraints.items) |flc| try checkReferences(b, flc.full);
+
+    // Attribute vars: every feature-declared value attribute. Sort is inferred per attribute from the first declared value
     // found for it; a constraint-only reference with no matching declared
     // value falls back to Int.
     var attr_sorts = std.StringHashMap([]const u8).init(alloc);
-    for (result.constraints) |c| {
-        var referenced = std.StringHashMap(void).init(alloc);
-        try collectDottedFromNode(&referenced, c.full);
-        var it = referenced.keyIterator();
-        while (it.next()) |k| {
-            if (!attr_sorts.contains(k.*)) try attr_sorts.put(k.*, "Int");
-        }
-    }
-    for (b.feature_local_constraints.items) |flc| {
-        var referenced = std.StringHashMap(void).init(alloc);
-        try collectDottedFromNode(&referenced, flc.full);
-        var it = referenced.keyIterator();
-        while (it.next()) |k| {
-            if (!attr_sorts.contains(k.*)) try attr_sorts.put(k.*, "Int");
-        }
-    }
     for (b.ordered_features.items) |name| {
         const info = b.hierarchy.get(name).?;
         for (info.attributes.items) |a| {
-            const key = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ name, a.key });
+            if (!isScalarValue(a.value)) continue;
+            const key = try cleanName(alloc, try std.fmt.allocPrint(alloc, "{s}.{s}", .{ name, a.key }));
             if (!attr_sorts.contains(key)) try attr_sorts.put(key, inferValueSort(a.value));
         }
     }
@@ -465,16 +518,19 @@ pub fn writeSmt(alloc: Allocator, w: *std.Io.Writer, result: *const parser.Parse
     for (b.ordered_features.items) |name| {
         const info = b.hierarchy.get(name).?;
         for (info.attributes.items) |a| {
+            if (!isScalarValue(a.value)) continue;
             if (!wrote_attr_asserts) {
                 try w.writeAll("\n; Attribute value constraints\n");
                 wrote_attr_asserts = true;
             }
             const key = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ name, a.key });
             try w.writeAll("(assert (= ");
-            try emitIdent(w, key);
+            try writeFeatureIdent(alloc, w, key);
             try w.writeAll(" ");
             if (a.value.len > 0 and (a.value[0] == '\'' or a.value[0] == '"')) {
                 try writeStringLiteral(w, a.value);
+            } else if (isBoolLiteral(a.value)) {
+                try w.writeAll(a.value);
             } else {
                 try writeNumeral(w, a.value);
             }
@@ -484,7 +540,7 @@ pub fn writeSmt(alloc: Allocator, w: *std.Io.Writer, result: *const parser.Parse
 
     if (b.root) |root| {
         try w.writeAll("\n; Root feature must be selected\n(assert ");
-        try writeFeatureIdent(w, root);
+        try writeFeatureIdent(alloc, w, root);
         try w.writeAll(")\n");
     }
 
@@ -492,22 +548,27 @@ pub fn writeSmt(alloc: Allocator, w: *std.Io.Writer, result: *const parser.Parse
     for (b.ordered_features.items) |name| {
         const info = b.hierarchy.get(name).?;
         for (info.children.items) |edge| {
-            try writeAssertImplies(w, edge.name, name);
+            try writeAssertImplies(alloc, w, edge.name, name);
             if (edge.kind == .mandatory) {
-                try writeAssertImplies(w, name, edge.name);
+                try writeAssertImplies(alloc, w, name, edge.name);
             }
         }
         for (info.groups.items) |g| {
             if (g.kind != .or_group and g.kind != .xor_group) continue;
-            try writeAssertGroupOr(w, name, g.members.items);
+            try writeAssertGroupOr(alloc, w, name, g.members.items);
             if (g.kind == .xor_group) {
                 for (g.members.items, 0..) |m1, i| {
                     for (g.members.items[i + 1 ..]) |m2| {
-                        try writeAssertExclusion(w, m1, m2);
+                        try writeAssertExclusion(alloc, w, m1, m2);
                     }
                 }
             }
         }
+    }
+
+    if (b.cardinality_groups.items.len > 0) {
+        try w.writeAll("\n; Group cardinalities\n");
+        for (b.cardinality_groups.items) |cg| try writeCardinalityGroup(alloc, w, cg);
     }
 
     if (result.constraints.len > 0) {

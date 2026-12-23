@@ -14,16 +14,9 @@ const constraint = @import("constraint");
 const conversion = @import("conversion");
 const builder_mod = @import("builder");
 
-/// std.debug.print, except a no-op on wasm32-emscripten (the Pyodide
-/// build, see build.zig's `pyodide` option and capi.zig's
-/// `std_options_debug_io` override): that target's `debug_io` is
-/// `std.Io.failing` (there is no working `std.Io.Threaded` for it), and
-/// std.debug.print hits `unreachable` once its internal buffer actually
-/// flushes to a failing writer -- not on every call, which is why this
-/// wasn't caught by earlier, shorter-output smoke testing. This module
-/// and capi.zig are the only shared code that runs on that target
-/// (uvl2cnf.zig etc. are native-only), so this is the one choke point
-/// that needs the guard.
+/// `std.debug.print`, except a no-op on wasm. The Pyodide build has no
+/// working stderr writer, and printing hits `unreachable` once its buffer
+/// is flushed.
 pub fn dbgPrint(comptime fmt: []const u8, args: anytype) void {
     if (comptime builtin.target.cpu.arch.isWasm()) return;
     std.debug.print(fmt, args);
@@ -34,14 +27,10 @@ pub const ConstraintCounts = struct {
     comparison_constraints: usize = 0,
 };
 
-/// Counts of constructs above the plain Boolean language level -- see
-/// README.md#non-boolean-constructs. Tier 1 (corrupts CNF correctness or loses
-/// a real constraint) first, then Tier 2 (a constraint is dropped), then
-/// Tier 3 (decorative metadata only). This is capi.zig's Python-facing
-/// struct (an `extern struct` for a stable C ABI layout) -- defined here
-/// so `uvl2cnf`'s `--loud` (uvl2cnf.zig) and `UVL(drop_non_boolean=False)`
-/// (capi.zig) share one `isThreatening` instead of each tracking the
-/// threatening-category list on its own.
+/// Counts of constructs above the Boolean language level, tier 1 first (see
+/// README.md#non-boolean-constructs). An `extern struct` so that the C ABI
+/// layout is stable. `uvl2cnf --loud` and `UVL(drop_non_boolean=False)` share
+/// `isThreatening`.
 pub const NonBooleanCounts = extern struct {
     cardinality_groups: usize = 0,
     constraint_attributes: usize = 0,
@@ -51,12 +40,11 @@ pub const NonBooleanCounts = extern struct {
     typed_features: usize = 0,
     attributed_features: usize = 0,
 
-    /// True iff a caller that wants to fail instead of silently
-    /// continuing (`uvl2cnf --loud`, `UVL(drop_non_boolean=False)`)
-    /// should refuse: any Tier 1/2 count is nonzero, except group
-    /// cardinality and constraint attributes are exempt when
-    /// `do_conversion` actually converts them instead of dropping them.
-    /// Tier 3 (typed/attributed features) never blocks.
+    /// Whether a caller that fails instead of continuing
+    /// (`uvl2cnf --loud`, `UVL(drop_non_boolean=False)`) should refuse. True
+    /// if any tier 1 or 2 count is nonzero, except group cardinalities and
+    /// constraint attributes that `do_conversion` converts. Tier 3 never
+    /// blocks.
     pub fn isThreatening(self: NonBooleanCounts, do_conversion: bool) bool {
         if (self.cardinality_features > 0) return true;
         if (self.attribute_ref_constraints > 0) return true;
@@ -99,17 +87,11 @@ fn printSkippedConstraint(line: u32, text: []const u8, level: []const u8) void {
     dbgPrint("Info: Skipping line {d}: '{s}' (LL: {s})\n", .{ line, trimmed, level });
 }
 
-/// Assigns ids, then emits, in order: the root unit clause, the
-/// hierarchy's own clauses, the `--conversion`/`conversion=True` clauses
-/// when `do_conversion` (group cardinality, feature-local constraint
-/// attributes -- see conversion.zig), and every Boolean-encodable
-/// top-level constraint's clauses. A constraint that isn't
-/// Boolean-encodable prints a per-constraint warning and is tallied into
-/// the returned `counts` instead of being silently skipped. Never
-/// simplifies -- a caller that wants `--simplify` runs
-/// `subsumption.simplify` over the returned clauses itself, since that
-/// decision is orthogonal to everything here.
-pub fn buildClauses(alloc: Allocator, result: *const parser.ParseResult, do_conversion: bool) !BuildResult {
+/// Assigns ids, then emits the root unit clause, the hierarchy's clauses,
+/// the conversion clauses if `do_conversion` (see conversion.zig) and the
+/// clauses of every Boolean constraint. A constraint that is not Boolean is
+/// warned about and tallied in `counts`. Does not simplify.
+pub fn buildClauses(alloc: Allocator, result: *const parser.ParseResult, do_conversion: bool, risky: bool) !BuildResult {
     var ids = try cnf.assignIds(alloc, &result.builder.features);
 
     var clauses = std.ArrayList([]i32).empty;
@@ -121,16 +103,59 @@ pub fn buildClauses(alloc: Allocator, result: *const parser.ParseResult, do_conv
     try cnf.hierarchyToCnf(alloc, &result.builder.hierarchy, &ids, &clauses);
 
     if (do_conversion) {
-        for (result.builder.cardinality_groups.items) |cg| {
+        const b = &result.builder;
+        if (!risky) {
+            if (b.cardinality_groups.items.len > 0) return conversion.refuse(error.NeedsRisky, "the group cardinality below '{s}'", .{b.cardinality_groups.items[0].parent});
+            if (b.cardinality_feature_count > 0) return conversion.refuse(error.NeedsRisky, "{d} feature cardinality annotation(s) above 1", .{b.cardinality_feature_count});
+        }
+        for (b.cardinality_groups.items) |cg| {
             try conversion.emitCardinalityGroupClauses(alloc, cg, &ids, &clauses);
         }
-        try conversion.emitFeatureLocalConstraintClauses(alloc, result.builder.feature_local_constraints.items, &ids, &clauses);
     }
 
     var counts = ConstraintCounts{};
-    for (result.constraints) |info| {
-        if (info.node) |node| {
-            const node_clauses = constraint.generateClauses(alloc, &ids, node) catch |err| switch (err) {
+    var all: std.ArrayList(parser.ConstraintInfo) = .empty;
+    try all.appendSlice(alloc, result.constraints);
+    if (do_conversion) {
+        for (result.builder.feature_local_constraints.items) |flc| {
+            try all.append(alloc, .{
+                .node = flc.node,
+                .full = flc.full,
+                .text_line = flc.text_line,
+                .text = flc.text,
+                .saw_dot = flc.saw_dot,
+                .saw_comparison = flc.saw_comparison,
+                .saw_bool_op = flc.saw_bool_op,
+            });
+        }
+    }
+    for (all.items) |info| {
+        var node = info.node;
+        var reason: []const u8 = "";
+        if (node == null and do_conversion) {
+            if (conversion.lower(alloc, &result.builder, info.full, risky)) |lowered| {
+                switch (lowered) {
+                    .node => |n| node = n,
+                    .constant => |holds| {
+                        if (!holds) {
+                            // Contradicts the root clause: no configuration.
+                            const clause = try alloc.alloc(i32, 1);
+                            clause[0] = -ids.get(result.builder.root.?).?;
+                            try clauses.append(alloc, clause);
+                        }
+                        continue;
+                    },
+                }
+            } else |err| switch (err) {
+                error.UsesTypedValue => reason = "typed value",
+                error.NotEvaluable => reason = "cannot be evaluated",
+                error.NeedsRisky => return conversion.refuse(error.NeedsRisky, "the sum/avg in line {d}", .{info.text_line}),
+                error.EnumerationTooLarge => return conversion.refuse(error.EnumerationTooLarge, "the constraint in line {d} needs too large an enumeration", .{info.text_line}),
+                error.OutOfMemory => return error.OutOfMemory,
+            }
+        }
+        if (node) |n| {
+            const node_clauses = constraint.generateClauses(alloc, &ids, n) catch |err| switch (err) {
                 error.UnknownFeature => {
                     dbgPrint("Warning: could not convert constraint at line {d}: unknown feature reference\n", .{info.text_line});
                     continue;
@@ -138,32 +163,26 @@ pub fn buildClauses(alloc: Allocator, result: *const parser.ParseResult, do_conv
                 else => return err,
             };
             for (node_clauses) |c| try clauses.append(alloc, c);
-        } else if (info.saw_dot) {
-            printSkippedConstraint(info.text_line, info.text, "attribute-reference");
+        } else if (info.saw_dot and !info.saw_comparison) {
+            printSkippedConstraint(info.text_line, info.text, if (reason.len > 0) reason else "attribute-reference");
             counts.attribute_ref_constraints += 1;
-        } else if (info.saw_comparison and info.saw_bool_op) {
-            printSkippedConstraint(info.text_line, info.text, "arithmetic");
-            counts.comparison_constraints += 1;
         } else if (info.saw_comparison) {
-            printSkippedConstraint(info.text_line, info.text, "comparison");
-            counts.comparison_constraints += 1;
+            const level: []const u8 = if (info.saw_dot) "attribute-reference" else if (info.saw_bool_op) "arithmetic" else "comparison";
+            printSkippedConstraint(info.text_line, info.text, if (reason.len > 0) reason else level);
+            if (info.saw_dot) counts.attribute_ref_constraints += 1 else counts.comparison_constraints += 1;
         }
     }
 
     return .{ .ids = ids, .clauses = clauses, .counts = counts };
 }
 
-/// Prints the "construct above the plain Boolean level" summary
-/// warnings -- Tier 1 (group/feature cardinality, feature-local
-/// constraint attributes), Tier 2 (attribute-ref/comparison constraints,
-/// from `counts`), Tier 3 (typed/attributed features) -- in one
-/// canonical order. See README.md#non-boolean-constructs.
+/// Prints the warnings for constructs above the Boolean level, tier 1 to 3.
 pub fn printNonBooleanWarnings(b: *const builder_mod.Builder, counts: ConstraintCounts, do_conversion: bool) void {
     if (b.cardinality_group_count > 0) {
         if (do_conversion) {
             dbgPrint("Info: {d} group(s) use a cardinality range ([i..j]); converted to enumerated Boolean clauses\n", .{b.cardinality_group_count});
         } else {
-            dbgPrint("Warning: {d} group(s) use a cardinality range ([i..j]); the bound is not enforced in the CNF (pass --conversion to encode it)\n", .{b.cardinality_group_count});
+            dbgPrint("Warning: {d} group(s) use a cardinality range ([i..j]); the bound is not enforced in the CNF (pass --conversion --risky to encode it)\n", .{b.cardinality_group_count});
         }
     }
     if (b.constraint_attribute_count > 0) {
@@ -174,7 +193,7 @@ pub fn printNonBooleanWarnings(b: *const builder_mod.Builder, counts: Constraint
         }
     }
     if (b.cardinality_feature_count > 0) {
-        dbgPrint("Warning: {d} feature(s) use a clone cardinality range ([i..j]); clone instances are not encoded -- see README.md#feature-cardinality-why-its-not-converted\n", .{b.cardinality_feature_count});
+        dbgPrint("Warning: {d} feature(s) use a clone cardinality range ([i..j]); clone instances are not encoded (pass --conversion --risky) -- see README.md#feature-cardinality\n", .{b.cardinality_feature_count});
     }
     const skipped_constraints = counts.attribute_ref_constraints + counts.comparison_constraints;
     if (skipped_constraints > 0) {
@@ -244,7 +263,7 @@ test "buildClauses: root, hierarchy, and a boolean constraint" {
         \\
     ;
     const result = try buildResult(alloc, src);
-    const built = try buildClauses(alloc, &result, false);
+    const built = try buildClauses(alloc, &result, false, false);
 
     try std.testing.expectEqual(@as(usize, 0), built.counts.attribute_ref_constraints);
     try std.testing.expectEqual(@as(usize, 0), built.counts.comparison_constraints);
@@ -263,7 +282,7 @@ test "buildClauses: dotted/comparison constraints are counted, not included" {
         \\features
         \\    Root {weight 3}
         \\        optional
-        \\            A
+        \\            A {enabled true}
         \\
         \\constraints
         \\    A.enabled => Root
@@ -271,7 +290,7 @@ test "buildClauses: dotted/comparison constraints are counted, not included" {
         \\
     ;
     const result = try buildResult(alloc, src);
-    const built = try buildClauses(alloc, &result, false);
+    const built = try buildClauses(alloc, &result, false, false);
 
     // A bare dotted reference used as a plain boolean operand (no
     // comparison at all) is the attribute_ref case; a numeric comparison
@@ -301,7 +320,7 @@ test "buildClauses: --conversion encodes a group-cardinality bound" {
     ;
     const result = try buildResult(alloc, src);
 
-    const without = try buildClauses(alloc, &result, false);
-    const with = try buildClauses(alloc, &result, true);
+    const without = try buildClauses(alloc, &result, false, false);
+    const with = try buildClauses(alloc, &result, true, true);
     try std.testing.expect(with.clauses.items.len > without.clauses.items.len);
 }

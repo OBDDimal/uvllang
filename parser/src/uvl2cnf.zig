@@ -4,6 +4,7 @@ const parser = @import("parser");
 const cnf = @import("cnf");
 const subsumption = @import("subsumption");
 const pipeline = @import("pipeline");
+const conversion = @import("conversion");
 const term = @import("term");
 
 fn usage(t: term.Style) void {
@@ -18,9 +19,13 @@ fn usage(t: term.Style) void {
     , .{});
     t.option("-v, --verbose", 17, "prints statistics");
     t.option("-h, --help", 17, "shows this help");
+    t.option("--version", 17, "prints the version");
     t.option("--simplify", 17, "removes redundant/subsumed clauses (incl. self-subsuming resolution)");
     t.option("--no-ssr", 17, "with --simplify, skips self-subsuming resolution");
     t.option("--conversion", 17, "converts some non-Boolean constructs instead of dropping them");
+    t.option("--risky", 17, "with --conversion, also converts what can grow exponentially");
+    t.option("--max-clauses <n>", 17, "with --risky, raises the clauses one group or constraint may need (default 100000)");
+    t.option("--max-instances <n>", 17, "with --risky, raises how many features feature cardinality may expand to (default 10000)");
     t.option("--loud", 17, "exits with an error instead of warnings when dropping non-Boolean constructs");
     std.debug.print("\n{s}", .{t.flag("--simplify")});
     std.debug.print(
@@ -49,6 +54,7 @@ fn usage(t: term.Style) void {
     std.debug.print(
         \\ applies some conversion strategies (Sundermann et al., SPLC'23) instead of dropping
         \\ non-Boolean constructs and constraints. See README.md#non-boolean-constructs for details.
+        \\Group cardinalities, feature cardinalities above 1 and sum/avg also need --risky.
         \\
         \\
     , .{});
@@ -84,11 +90,19 @@ pub fn main(init: std.process.Init) !u8 {
     var no_ssr = false;
     var do_conversion = false;
     var do_loud = false;
+    var risky = false;
+    var max_clauses: usize = 0;
+    var max_instances: usize = 0;
     var verbose = false;
 
-    for (args[1..]) |arg| {
+    var ai: usize = 1;
+    while (ai < args.len) : (ai += 1) {
+        const arg = args[ai];
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             usage(t);
+            return 0;
+        } else if (std.mem.eql(u8, arg, "--version")) {
+            term.printVersion("uvl2cnf");
             return 0;
         } else if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--verbose")) {
             verbose = true;
@@ -100,6 +114,14 @@ pub fn main(init: std.process.Init) !u8 {
             no_ssr = true;
         } else if (std.mem.eql(u8, arg, "--conversion")) {
             do_conversion = true;
+        } else if (std.mem.eql(u8, arg, "--risky")) {
+            risky = true;
+        } else if (std.mem.eql(u8, arg, "--max-clauses")) {
+            ai += 1;
+            max_clauses = t.count(arg, if (ai < args.len) args[ai] else null) orelse return 1;
+        } else if (std.mem.eql(u8, arg, "--max-instances")) {
+            ai += 1;
+            max_instances = t.count(arg, if (ai < args.len) args[ai] else null) orelse return 1;
         } else if (std.mem.eql(u8, arg, "--loud")) {
             do_loud = true;
         } else if (in_path == null) {
@@ -122,28 +144,51 @@ pub fn main(init: std.process.Init) !u8 {
         .{stripExtension(basename(in_file))},
     );
 
+    if ((max_clauses > 0 or max_instances > 0) and !risky) {
+        t.err("--max-clauses and --max-instances raise limits of risky conversions: they need --conversion --risky", .{});
+        return 1;
+    }
+    parser.expand.setLimits(max_clauses, max_instances);
+
     const source = std.Io.Dir.cwd().readFileAlloc(io, in_file, alloc, .unlimited) catch |err| {
         t.err("could not read '{s}': {t}", .{ in_file, err });
         return 1;
     };
 
     const tokens = lexer.tokenize(alloc, source) catch |err| {
-        t.err("lex failure: {t}", .{err});
+        t.err("lex failure: {t}{f}", .{ err, lexer.Near{ .err = err } });
         return 1;
     };
 
-    const result = parser.parseModel(alloc, tokens) catch |err| {
-        t.err("parse failure: {t}", .{err});
+    const parsed = parser.parseModel(alloc, tokens) catch |err| {
+        t.err("parse failure: {t}{f}", .{ err, lexer.Near{ .err = err } });
         return 1;
     };
 
     if (parse_only) return 0;
 
+    const result = parser.expand.run(alloc, &parsed, do_conversion and risky) catch |err| {
+        t.err("{s}", .{parser.expand.describe(err) orelse @errorName(err)});
+        return 1;
+    };
+
     if (verbose) {
         t.stat("Parsed {d} feature(s), {d} constraint(s)", .{ result.builder.features.count(), result.constraints.len });
     }
 
-    const built = try pipeline.buildClauses(alloc, &result, do_conversion);
+    if (risky and !do_conversion) t.warn("--risky has no effect without --conversion", .{});
+
+    const built = pipeline.buildClauses(alloc, &result, do_conversion, risky) catch |err| switch (err) {
+        error.NeedsRisky => {
+            t.err("converting {s} can blow up; pass --risky to do it anyway", .{conversion.diagnostic()});
+            return 1;
+        },
+        error.EnumerationTooLarge => {
+            t.err("{s}", .{conversion.diagnostic()});
+            return 1;
+        },
+        else => return err,
+    };
     var ids = built.ids;
     const clauses = built.clauses;
 

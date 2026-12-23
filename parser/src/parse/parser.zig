@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const tok = @import("token");
 const Token = tok.Token;
@@ -7,7 +8,10 @@ const builder_mod = @import("builder");
 const Builder = builder_mod.Builder;
 const constraint = @import("constraint");
 
-pub const ParseError = error{ UnexpectedToken, UnexpectedEnd, NoFeatures } || Allocator.Error || constraint.ParseError;
+pub const ParseError = error{ UnexpectedToken, UnexpectedEnd, NoFeatures, DuplicateFeature, UnknownReference, NotBoolean } || Allocator.Error || constraint.ParseError;
+
+/// Feature cardinality rewriting, applied to a `ParseResult`.
+pub const expand = @import("expand.zig");
 
 const P = struct {
     alloc: Allocator,
@@ -55,12 +59,9 @@ fn parseReferenceName(p: *P) ![]const u8 {
     return name.toOwnedSlice(p.alloc);
 }
 
-/// Parses a `cardinality_lit` token's raw text -- `"[n]"`, `"[n..m]"`, or
-/// `"[n..*]"` (brackets included, per `lexer.zig:scanCardinality`) -- into
-/// a `builder_mod.CardinalityRange`. Malformed input (should be
-/// unreachable, since the lexer only emits this token for text matching
-/// its own regex) falls back to `{0, 0}` rather than erroring, since this
-/// is metadata for an optional conversion, not load-bearing for parsing.
+/// Parses the text of a `cardinality_lit` token (`[n]`, `[n..m]` or
+/// `[n..*]`, brackets included). The lexer only emits well-formed text, so
+/// malformed input falls back to `{0, 0}`.
 fn parseCardinalityRange(text: []const u8) builder_mod.CardinalityRange {
     if (text.len < 2) return .{ .min = 0, .max = 0 };
     const inner = text[1 .. text.len - 1];
@@ -75,11 +76,8 @@ fn parseCardinalityRange(text: []const u8) builder_mod.CardinalityRange {
     return .{ .min = n, .max = n };
 }
 
-/// Splits the inner text of a bracketed list (`"[a, b, c]"`, brackets
-/// included in `bracketed`) on top-level commas -- i.e. commas not nested
-/// inside `()`/`[]`/`{}`, since a single constraint expression can itself
-/// contain a comma (e.g. `sum(A, B)`). Trims surrounding whitespace from
-/// each item; an empty list (`"[]"`) yields zero items.
+/// Splits a bracketed list such as `[a, b, c]` on its top-level commas, so
+/// that `sum(A, B)` stays whole. Items are trimmed, `[]` has none.
 fn splitTopLevelCommaList(alloc: Allocator, bracketed: []const u8) ![]const []const u8 {
     const inner = bracketed[1 .. bracketed.len - 1];
     var items = std.ArrayList([]const u8).empty;
@@ -101,15 +99,18 @@ fn splitTopLevelCommaList(alloc: Allocator, bracketed: []const u8) ![]const []co
     return items.toOwnedSlice(alloc);
 }
 
-/// Re-lexes and parses one feature-local constraint expression (already
-/// isolated as raw text by the caller), appending it to
-/// `b.feature_local_constraints` on success. Silently does nothing on a
-/// lex/parse failure -- this is best-effort extraction for an optional
-/// conversion, not something that should fail the whole model parse; the
-/// construct is still counted via `constraint_attribute_count` either way.
+/// Parses one feature-local constraint from its source text and records it
+/// in `b.feature_local_constraints`. Text that does not parse is skipped here
+/// and reported by `checkConstraint`.
 fn extractFeatureLocalConstraint(p: *P, b: *Builder, feature_name: []const u8, text: []const u8, line: u32) ParseError!void {
-    const sub_tokens = lexer.tokenize(p.alloc, text) catch return;
-    const parsed = constraint.parseConstraint(p.alloc, sub_tokens, 0) catch return;
+    const sub_tokens = lexer.tokenize(p.alloc, text) catch {
+        reportConstraint(line, text, "cannot be parsed");
+        return ParseError.UnexpectedToken;
+    };
+    const parsed = constraint.parseConstraint(p.alloc, sub_tokens, 0) catch |err| {
+        reportConstraint(line, text, "cannot be parsed");
+        return err;
+    };
     try b.feature_local_constraints.append(p.alloc, .{
         .feature = feature_name,
         .node = parsed.node,
@@ -129,11 +130,8 @@ fn isFeatureType(k: Kind) bool {
     };
 }
 
-/// Reconstructs the raw source text spanning `first`..`last` inclusive.
-/// Every Token.text is already a slice into the original source buffer and
-/// tokens within one span are always contiguous in it, so this needs no
-/// separate reference to that buffer -- just pointer arithmetic between
-/// the two slices.
+/// The source text from `first` to `last` inclusive. Token texts are slices
+/// of one buffer, so the span is the memory between them.
 fn spanText(first: Token, last: Token) []const u8 {
     const start_addr = @intFromPtr(first.text.ptr);
     const end_addr = @intFromPtr(last.text.ptr) + last.text.len;
@@ -147,11 +145,8 @@ fn isValueStart(k: Kind) bool {
     };
 }
 
-/// Consumes a balanced bracketed span starting at the current token (which
-/// must be lparen/lbrack/lbrace), returning its raw source text. Used both
-/// to reconstruct vector/nested-attributes attribute values, and to skip a
-/// `constraints { [...] }` list attribute's body without extracting it
-/// (LarkFeatureExtractor doesn't either -- see parseAttribute below).
+/// Consumes a balanced span that starts at the current bracket token and
+/// returns its source text.
 fn skipBalanced(p: *P) ParseError![]const u8 {
     const first = p.cur();
     var depth: i32 = 0;
@@ -170,9 +165,8 @@ fn skipBalanced(p: *P) ParseError![]const u8 {
     return spanText(first, last);
 }
 
-/// Skips a bare `constraint <expr>` attribute body up to the top-level
-/// comma/close-brace that ends it (tracking paren depth only -- the only
-/// bracket a constraint expression can contain, e.g. `sum(A, B)`).
+/// Skips a `constraint <expr>` body up to the comma or closing brace that
+/// ends it, outside parentheses.
 fn skipUntilCommaOrRbrace(p: *P) ParseError![]const u8 {
     const first = p.cur();
     var depth: i32 = 0;
@@ -200,11 +194,8 @@ fn parseValue(p: *P) ParseError![]const u8 {
 }
 
 /// attribute: value_attribute | constraint_attribute
-/// Only value_attribute is extracted into feature_attributes, matching
-/// LarkFeatureExtractor._extract_attributes/AntlrFeatureExtractor's
-/// enterValueAttribute, which never handle constraint_attribute either --
-/// constraint/constraints attribute bodies are parsed just far enough to
-/// skip them correctly.
+/// Only value attributes are recorded. Constraint attributes are kept in
+/// `feature_local_constraints`.
 fn parseAttribute(p: *P, b: *Builder, feature_name: []const u8) ParseError!void {
     switch (p.cur().kind) {
         .constraint_key => {
@@ -227,16 +218,20 @@ fn parseAttribute(p: *P, b: *Builder, feature_name: []const u8) ParseError!void 
             b.constraint_attribute_count += 1;
         },
         else => {
-            // value_attribute: key value?. A bare key with no value (e.g.
-            // `abstract`) matches LarkFeatureExtractor/AntlrFeatureExtractor:
-            // neither records it into feature_attributes either (both only
-            // call add_attribute when `key and value` are both present) --
-            // so it's consumed here but not added.
+            // value_attribute: key value?. A bare key is not recorded.
             if (!isReferenceStart(p.cur().kind)) return ParseError.UnexpectedToken;
             const key = p.advance().text;
-            if (isValueStart(p.cur().kind)) {
+            const is_abstract_key = std.mem.eql(u8, key, "abstract");
+            if (p.check(.lbrack)) {
+                _ = try skipBalanced(p);
+                warnVector(feature_name, key);
+            } else if (isValueStart(p.cur().kind)) {
                 const value = try parseValue(p);
+                if (value[0] == '{') warnNested(feature_name, key);
                 try b.addAttribute(feature_name, key, value);
+                if (is_abstract_key and std.mem.eql(u8, value, "true")) b.markAbstract(feature_name);
+            } else if (is_abstract_key) {
+                b.markAbstract(feature_name);
             }
         },
     }
@@ -266,13 +261,16 @@ fn parseFeature(p: *P, b: *Builder) ParseError!void {
     }
 
     const name = try parseReferenceName(p);
+    if (b.features.contains(name)) return ParseError.DuplicateFeature;
     try b.startFeature(name);
     defer b.endFeature();
     if (feature_type) |t| b.setFeatureType(name, t);
 
     if (p.check(.cardinality_key)) {
         _ = p.advance();
+        const range_text = p.cur().text;
         try p.expect(.cardinality_lit);
+        b.hierarchy.getPtr(name).?.cardinality = parseCardinalityRange(range_text);
         b.cardinality_feature_count += 1;
     }
     if (p.check(.lbrace)) try parseAttributes(p, b, name);
@@ -324,14 +322,9 @@ fn parseGroup(p: *P, b: *Builder) ParseError!void {
             try parseGroupSpec(p, b);
         },
         .cardinality_lit => {
-            // Cardinality groups are never wrapped with startGroup/endGroup
-            // (see builder.zig's doc comment): their members become plain
-            // optional children of the enclosing feature, with no clause
-            // anywhere enforcing the [i..j] bound by default -- see
-            // README.md#non-boolean-constructs, Tier 1. `--conversion`/
-            // `conversion=True` encodes the bound from the
-            // `Builder.cardinality_groups` side-channel captured here
-            // instead (see capi.zig/uvl2cnf.zig).
+            // No group is opened: the members are plain optional children and
+            // the bound is only encoded by `--conversion`, from
+            // `Builder.cardinality_groups`.
             const range = parseCardinalityRange(p.cur().text);
             _ = p.advance();
             b.cardinality_group_count += 1;
@@ -352,13 +345,10 @@ fn parseGroup(p: *P, b: *Builder) ParseError!void {
 
 pub const ConstraintInfo = struct {
     node: ?*constraint.Node,
-    /// The complete tree regardless of `node` -- see `constraint.ConstraintParse.full`.
+    /// The whole tree, also where `node` is null (see `constraint.ConstraintParse.full`).
     full: *constraint.Node,
     text_line: u32,
-    /// Raw source text of the constraint, matching what
-    /// LarkFeatureExtractor/AntlrFeatureExtractor capture into
-    /// boolean_constraints/arithmetic_constraints (reconstructed from
-    /// token text there too, via Lark's tree-join / ANTLR's .getText()).
+    /// The constraint as written.
     text: []const u8,
     saw_dot: bool,
     saw_comparison: bool,
@@ -406,8 +396,223 @@ fn parseImports(p: *P) ParseError!void {
     try p.expect(.dedent);
 }
 
+/// Whether the warnings about the model itself are printed. The Python
+/// wrapper switches them off after the first parse of a source.
+pub threadlocal var parse_warnings: bool = true;
+
+/// Prints a warning about the model on stderr, except on wasm (no stderr), in
+/// tests, and while `parse_warnings` is off.
+fn parseWarning(comptime fmt: []const u8, args: anytype) void {
+    if (comptime builtin.target.cpu.arch.isWasm()) return;
+    if (builtin.is_test or !parse_warnings) return;
+    std.debug.print("Warning: " ++ fmt ++ "\n", args);
+}
+
+fn warnGroupBound(parent: []const u8, min: u32, members: usize) void {
+    parseWarning("the group below '{s}' requires {d} of its {d} member(s): '{s}' can never be selected", .{ parent, min, members, parent });
+}
+
+fn checkConstraint(b: *const Builder, imports: bool, line: u32, text: []const u8, full: *const constraint.Node) ParseError!void {
+    const not_boolean = "is a number, not a Boolean: a constraint must be true or false (compare it, e.g. with > 0)";
+    if (imports) {
+        checkBare(full) catch |err| {
+            reportConstraint(line, text, not_boolean);
+            return err;
+        };
+        return;
+    }
+    checkReferences(b, full) catch |err| {
+        switch (err) {
+            error.NotBoolean => reportConstraint(line, text, not_boolean),
+            error.UnknownReference => reportConstraint(line, text, "refers to an unknown feature or to an attribute without a scalar value"),
+        }
+        return err;
+    };
+}
+
+fn warnVector(feature: []const u8, key: []const u8) void {
+    parseWarning("vector attributes are not supported: '{s}' of feature '{s}' is dropped; a constraint naming it is an error", .{ key, feature });
+}
+
+fn warnNested(feature: []const u8, key: []const u8) void {
+    parseWarning("nested attributes are not supported: '{s}' of feature '{s}' is kept as written (uvl2uvl), but is left out of SMT-LIB and CNF and a constraint naming it ('{s}.{s}.<name>') is an error", .{ key, feature, feature, key });
+}
+
+/// The first problem `parseModel` found in the model, in words, or empty. It
+/// is what the tools print on stderr, kept for callers that cannot (wasm).
+pub const diagnostic = lexer.diagnostic;
+const setDiagnostic = lexer.setDiagnostic;
+
+fn reportConstraint(line: u32, text: []const u8, problem: []const u8) void {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    setDiagnostic("line {d}: constraint '{s}' {s}", .{ line, trimmed, problem });
+    if (comptime builtin.target.cpu.arch.isWasm()) return;
+    if (builtin.is_test) return;
+    std.debug.print("Error: line {d}: constraint '{s}' {s}\n", .{ line, trimmed, problem });
+}
+
+/// Every reference must name a feature or a declared scalar attribute.
+fn checkReference(b: *const Builder, name: []const u8) error{UnknownReference}!void {
+    if (b.features.contains(name)) return;
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return error.UnknownReference;
+    const info = b.hierarchy.get(name[0..dot]) orelse return error.UnknownReference;
+    for (info.attributes.items) |a| {
+        if (!std.mem.eql(u8, a.key, name[dot + 1 ..])) continue;
+        if (a.value.len == 0 or a.value[0] == '[' or a.value[0] == '{') break;
+        return;
+    }
+    return error.UnknownReference;
+}
+
+fn checkArithReferences(b: *const Builder, n: *const constraint.ArithNode) error{UnknownReference}!void {
+    switch (n.*) {
+        .ref => |name| try checkReference(b, name),
+        .add, .sub, .mul, .div => |ab| {
+            try checkArithReferences(b, ab[0]);
+            try checkArithReferences(b, ab[1]);
+        },
+        .aggregate => |agg| switch (agg.func) {
+            .sum, .avg => if (agg.scope) |s| {
+                if (!b.features.contains(s)) return error.UnknownReference;
+            },
+            .len, .floor, .ceil => try checkReference(b, agg.arg),
+        },
+        .num, .str => {},
+    }
+}
+
+/// A number is not a Boolean: a bare arithmetic term, or a numeric attribute
+/// on its own, is no constraint.
+fn isBareValue(b: *const Builder, name: []const u8) bool {
+    if (b.features.contains(name)) return false;
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
+    const info = b.hierarchy.get(name[0..dot]) orelse return false;
+    for (info.attributes.items) |a| {
+        if (!std.mem.eql(u8, a.key, name[dot + 1 ..])) continue;
+        return !std.mem.eql(u8, a.value, "true") and !std.mem.eql(u8, a.value, "false");
+    }
+    return false;
+}
+
+fn checkReferences(b: *const Builder, n: *const constraint.Node) error{ UnknownReference, NotBoolean }!void {
+    switch (n.*) {
+        .lit => |name| {
+            try checkReference(b, name);
+            if (isBareValue(b, name)) return error.NotBoolean;
+        },
+        .not => |inner| try checkReferences(b, inner),
+        .and_, .or_, .implies, .equiv => |ab| {
+            try checkReferences(b, ab[0]);
+            try checkReferences(b, ab[1]);
+        },
+        .cmp => |cmp| {
+            try checkArithReferences(b, cmp.lhs);
+            try checkArithReferences(b, cmp.rhs);
+        },
+        .invalid => return error.NotBoolean,
+    }
+}
+
+/// The part of `checkReferences` that needs no other model: a bare
+/// arithmetic term.
+fn checkBare(n: *const constraint.Node) error{NotBoolean}!void {
+    switch (n.*) {
+        .not => |inner| try checkBare(inner),
+        .and_, .or_, .implies, .equiv => |ab| {
+            try checkBare(ab[0]);
+            try checkBare(ab[1]);
+        },
+        .invalid => return error.NotBoolean,
+        .lit, .cmp => {},
+    }
+}
+
+fn allFeatures(b: *const Builder, n: *const constraint.Node) bool {
+    return switch (n.*) {
+        .lit => |name| b.features.contains(name),
+        .not => |a| allFeatures(b, a),
+        .and_, .or_, .implies, .equiv => |ab| allFeatures(b, ab[0]) and allFeatures(b, ab[1]),
+        .cmp, .invalid => false,
+    };
+}
+
+/// Printed here so that no tool can read a model without saying so. Silent
+/// on wasm, where stderr is not available: the Python and JS wrappers warn.
+fn warnImports() void {
+    parseWarning("imports and namespaces are not supported: imported models are not loaded, so their features have no subtree and their constraints are missing", .{});
+}
+
+/// The name as it is written out: without quotes.
+fn unquoted(alloc: Allocator, name: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, name, '"') == null) return name;
+    return std.mem.replaceOwned(u8, alloc, name, "\"", "");
+}
+
+/// Whether feature cardinality gives some feature the name `name`: a clone
+/// is `F@i`, and a feature below clones repeats their indices (`A@i@j`).
+/// `names` maps the unquoted name of every declared feature to the written one.
+fn isInstanceName(b: *const Builder, names: *const std.StringHashMap([]const u8), name: []const u8) !bool {
+    var indices = std.ArrayList(u32).empty;
+    var base = name;
+    while (std.mem.lastIndexOfScalar(u8, base, '@')) |at| {
+        const digits = base[at + 1 ..];
+        if (digits.len == 0 or digits[0] == '0') return false;
+        for (digits) |c| if (!std.ascii.isDigit(c)) return false;
+        try indices.append(names.allocator, std.fmt.parseInt(u32, digits, 10) catch return false);
+        base = base[0..at];
+        const declared = names.get(base) orelse continue;
+
+        // `indices` is innermost first, as is the walk up from `declared`.
+        var used: usize = 0;
+        var cur: ?[]const u8 = declared;
+        while (cur) |c| {
+            const info = b.hierarchy.get(c).?;
+            if (info.cardinality) |range| {
+                const max = range.max orelse std.math.maxInt(u32);
+                if (max > 1 and used < indices.items.len and indices.items[used] <= max) used += 1;
+            }
+            cur = info.parent;
+        }
+        if (used == indices.items.len) return true;
+    }
+    return false;
+}
+
+/// Feature names must stay distinct as written out, including the names of
+/// the instances that feature cardinality stands for.
+fn checkNames(alloc: Allocator, b: *const Builder) !void {
+    var names = std.StringHashMap([]const u8).init(alloc);
+    for (b.ordered_features.items) |name| {
+        const gop = try names.getOrPut(try unquoted(alloc, name));
+        if (gop.found_existing) return reportName(name, "is declared twice (quotes do not distinguish names)");
+        gop.value_ptr.* = name;
+    }
+    for (b.ordered_features.items) |name| {
+        if (try isInstanceName(b, &names, try unquoted(alloc, name))) {
+            return reportName(name, "collides with a generated instance name (name@index) of a feature cardinality");
+        }
+    }
+}
+
+fn reportName(name: []const u8, problem: []const u8) error{DuplicateFeature} {
+    setDiagnostic("feature name '{s}' {s}", .{ name, problem });
+    if (!comptime builtin.target.cpu.arch.isWasm()) {
+        if (!builtin.is_test) std.debug.print("Error: feature name '{s}' {s}\n", .{ name, problem });
+    }
+    return error.DuplicateFeature;
+}
+
+/// The line of the next token that is not layout, as the layout tokens carry
+/// the line before.
+fn errorLine(p: *const P) u32 {
+    var i = p.pos;
+    while (i < p.tokens.len and (p.tokens[i].kind == .newline or p.tokens[i].kind == .indent or p.tokens[i].kind == .dedent)) i += 1;
+    return p.tokens[@min(i, p.tokens.len - 1)].line;
+}
+
 pub fn parseModel(alloc: Allocator, tokens: []const Token) ParseError!ParseResult {
     var p = P{ .alloc = alloc, .tokens = tokens };
+    errdefer lexer.error_line = errorLine(&p);
     var b = Builder.init(alloc);
 
     if (p.check(.namespace_key)) {
@@ -419,7 +624,10 @@ pub fn parseModel(alloc: Allocator, tokens: []const Token) ParseError!ParseResul
         try parseIncludes(&p);
         p.skipNewlineIfPresent();
     }
+    var imports = false;
     if (p.check(.imports_key)) {
+        imports = true;
+        warnImports();
         try parseImports(&p);
         p.skipNewlineIfPresent();
     }
@@ -457,11 +665,38 @@ pub fn parseModel(alloc: Allocator, tokens: []const Token) ParseError!ParseResul
         try p.expect(.dedent);
     }
 
-    // A valid UVL model has at least one feature (the root); this also
-    // rejects non-UVL input that happens not to hit any of the branches
-    // above (e.g. a DIMACS or SMT-LIB file) instead of silently returning
-    // an empty model.
+    // Rejects input that is not UVL (a DIMACS or SMT-LIB file) instead of
+    // returning an empty model.
     if (b.ordered_features.items.len == 0) return ParseError.NoFeatures;
+
+    // Anything left over (a misspelled section, a bad indent) is an error and
+    // not silently dropped.
+    while (p.check(.newline)) _ = p.advance();
+    if (!p.check(.eof)) return ParseError.UnexpectedToken;
+    try checkNames(alloc, &b);
+
+    // A dotted name may be a feature (imported ones are written that way),
+    // not an attribute: such constraints are Boolean after all.
+    for (constraints.items) |*c| {
+        if (c.saw_dot and !c.saw_comparison and allFeatures(&b, c.full)) {
+            c.node = c.full;
+            c.saw_dot = false;
+        }
+    }
+    for (b.feature_local_constraints.items) |*c| {
+        if (c.saw_dot and !c.saw_comparison and allFeatures(&b, c.full)) {
+            c.node = c.full;
+            c.saw_dot = false;
+        }
+    }
+
+    for (b.cardinality_groups.items) |cg| {
+        if (cg.range.min > cg.members.items.len) warnGroupBound(cg.parent, cg.range.min, cg.members.items.len);
+    }
+
+    // With imports the referenced names may live in another file.
+    for (constraints.items) |c| try checkConstraint(&b, imports, c.text_line, c.text, c.full);
+    for (b.feature_local_constraints.items) |c| try checkConstraint(&b, imports, c.text_line, c.text, c.full);
 
     return .{ .builder = b, .constraints = try constraints.toOwnedSlice(alloc) };
 }
@@ -493,8 +728,7 @@ test "feature type and attributes are captured" {
 
     const root_info = result.builder.hierarchy.get("Root").?;
     try std.testing.expect(root_info.feature_type == null);
-    // "abstract" is a bare key with no value -- not recorded, matching
-    // LarkFeatureExtractor/AntlrFeatureExtractor.
+    // "abstract" is a bare key and is not recorded.
     try std.testing.expectEqual(@as(usize, 2), root_info.attributes.items.len);
     try std.testing.expectEqualStrings("weight", root_info.attributes.items[0].key);
     try std.testing.expectEqualStrings("3", root_info.attributes.items[0].value);
@@ -504,11 +738,10 @@ test "feature type and attributes are captured" {
     const label_info = result.builder.hierarchy.get("Label").?;
     try std.testing.expectEqualStrings("String", label_info.feature_type.?);
     try std.testing.expectEqualStrings("Root", label_info.parent.?);
-    try std.testing.expectEqual(@as(usize, 2), label_info.attributes.items.len);
+    // The vector `tags` is dropped.
+    try std.testing.expectEqual(@as(usize, 1), label_info.attributes.items.len);
     try std.testing.expectEqualStrings("default", label_info.attributes.items[0].key);
     try std.testing.expectEqualStrings("\"hello\"", label_info.attributes.items[0].value);
-    try std.testing.expectEqualStrings("tags", label_info.attributes.items[1].key);
-    try std.testing.expectEqualStrings("[1, 2]", label_info.attributes.items[1].value);
 
     try std.testing.expectEqual(@as(usize, 1), result.builder.typed_feature_count);
     try std.testing.expectEqual(@as(usize, 2), result.builder.attributed_feature_count);
@@ -541,12 +774,8 @@ test "constraint attribute bodies are skipped, not extracted" {
     try std.testing.expectEqual(@as(usize, 0), result.constraints.len);
     try std.testing.expectEqual(@as(usize, 2), result.builder.constraint_attribute_count);
 
-    // Extraction into feature_local_constraints happens unconditionally
-    // at parse time; only *using* it for CNF generation is gated by
-    // uvl2cnf --conversion. "constraint A => B" is one FeatureLocalConstraint;
-    // "constraints [A, B]" is two bare-literal ones (each just a
-    // reference, not a real boolean expression, so both parse to a plain
-    // `.lit` node).
+    // `constraint A => B` is one feature-local constraint, `constraints [A, B]`
+    // is two, each a plain `.lit` node.
     try std.testing.expectEqual(@as(usize, 3), result.builder.feature_local_constraints.items.len);
     const flc = result.builder.feature_local_constraints.items;
     try std.testing.expectEqualStrings("Root", flc[0].feature);
@@ -624,4 +853,22 @@ test "parseModel accepts a single-feature model" {
     const tokens = try lexer.tokenize(alloc, "features\n    Root\n");
     const result = try parseModel(alloc, tokens);
     try std.testing.expectEqual(@as(usize, 1), result.builder.ordered_features.items.len);
+}
+
+test "parseModel: names that would clash as written out or once cloned" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const clashing = [_][]const u8{
+        "features\n\tR\n\t\toptional\n\t\t\tF\n\t\t\t\"F\"\n",
+        "features\n\tR\n\t\toptional\n\t\t\tF cardinality [1..2]\n\t\t\t\"F@2\"\n",
+        "features\n\tR\n\t\toptional\n\t\t\tF cardinality [1..2]\n\t\t\t\toptional\n\t\t\t\t\tA\n\t\t\t\"A@1\"\n",
+    };
+    for (clashing) |text| {
+        const tokens = try lexer.tokenize(a, text);
+        try std.testing.expectError(error.DuplicateFeature, parseModel(a, tokens));
+    }
+    // No instance has this name.
+    const tokens = try lexer.tokenize(a, "features\n\tR\n\t\toptional\n\t\t\tF cardinality [1..2]\n\t\t\t\"F@3\"\n");
+    _ = try parseModel(a, tokens);
 }
