@@ -4,6 +4,8 @@
 //! constraints.
 
 const std = @import("std");
+const diag = @import("diag");
+const lexer = @import("lexer");
 const Allocator = std.mem.Allocator;
 const builder_mod = @import("builder");
 const HInfo = builder_mod.HInfo;
@@ -171,7 +173,7 @@ fn applyDeclarations(
             if (isPlainOptionalChild(hierarchy, parent, name)) try group.members.append(alloc, name);
         }
         if (group.members.items.len != g.members.len) {
-            std.debug.print("Warning: any2uvl: a group cardinality below '{s}' does not fit the recovered hierarchy and is dropped\n", .{parent});
+            diag.warn(.dropped_cardinality, .{ .feature = parent }, "Warning: any2uvl: ", "a group cardinality below '{s}' does not fit the recovered hierarchy and is dropped", .{parent});
             continue;
         }
         try out.append(alloc, group);
@@ -192,9 +194,9 @@ fn isPlainOptionalChild(hierarchy: *const std.StringHashMap(HInfo), parent: []co
     return false;
 }
 
-pub const ParseDimacsError = error{ OutOfMemory, NoHeader };
+pub const ParseDimacsError = error{ InvalidInput, OutOfMemory, NoHeader };
 
-/// Parses the `c <id> <name>` comments (bare multi-word names are quoted),
+/// Parses the `c <id> <name>` comments (bare names with spaces or dots are quoted),
 /// the `p cnf <nv> <nc>` header and the clauses, each sorted by absolute
 /// value. A variable without a comment gets the name `F<id>`. `nv` is the
 /// larger of the declared count and every id seen, as headers can undercount.
@@ -222,9 +224,13 @@ pub fn parseDimacs(alloc: Allocator, text: []const u8) ParseDimacsError!ParsedDi
 
             var name = rest;
             if (!(name.len >= 2 and name[0] == '"' and name[name.len - 1] == '"')) {
-                if (std.mem.indexOfScalar(u8, name, ' ') != null) {
+                if (!lexer.isPlainName(name)) {
                     name = try std.fmt.allocPrint(alloc, "\"{s}\"", .{name});
                 }
+            }
+            if (name[0] == '"' and std.mem.indexOfScalar(u8, name[1 .. name.len - 1], '"') != null) {
+                diag.print("Error: any2uvl: '{s}' is not a UVL name\n", .{rest});
+                return error.InvalidInput;
             }
             try id_to_name.put(id, name);
             try name_to_id.put(name, id);
@@ -1493,7 +1499,7 @@ pub fn recoverFromParsed(
 
     if (optimize) {
         const applied = try runOptimizer(alloc, &built.hierarchy, built.root_name, &parsed.name_to_id, &parsed.id_to_name, parsed.clauses.items, &clause_set, &hier_set);
-        std.debug.print("optimize_from_cnf: {d} moves applied\n", .{applied});
+        diag.print("optimize_from_cnf: {d} moves applied\n", .{applied});
     }
 
     var aw = std.Io.Writer.Allocating.init(out_alloc);
@@ -1523,7 +1529,7 @@ pub fn recoverFromParsed(
     }
     const n_ctcs = try writeResidualCtcs(alloc, &aw.writer, ctc_clauses.items, &parsed.id_to_name);
     if (optimize) {
-        std.debug.print("optimize_from_cnf: {d} CTCs remaining\n", .{n_ctcs});
+        diag.print("optimize_from_cnf: {d} CTCs remaining\n", .{n_ctcs});
     }
 
     if (extra_constraints.len > 0) {

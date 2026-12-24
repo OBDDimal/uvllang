@@ -8,6 +8,7 @@ const std = @import("std");
 /// architecture (who depends on whom) is written down.
 const Modules = struct {
     term: *std.Build.Module,
+    diag: *std.Build.Module,
     token: *std.Build.Module,
     lexer: *std.Build.Module,
     constraint: *std.Build.Module,
@@ -22,6 +23,7 @@ const Modules = struct {
     legacy_writer: *std.Build.Module,
     recovery: *std.Build.Module,
     pipeline: *std.Build.Module,
+    model_json: *std.Build.Module,
 };
 
 const Import = struct { name: []const u8, module: *std.Build.Module };
@@ -67,6 +69,7 @@ fn buildModules(
     // Leaves first: each module lists only the modules it directly
     // @imports by name in its own source.
     const term = newModule(b, "src/term.zig", target, optimize, pyodide, &.{});
+    const diag = newModule(b, "src/diag.zig", target, optimize, pyodide, &.{});
     const token = newModule(b, "src/parse/token.zig", target, optimize, pyodide, &.{});
     const lexer = newModule(b, "src/parse/lexer.zig", target, optimize, pyodide, &.{
         .{ .name = "token", .module = token },
@@ -79,6 +82,7 @@ fn buildModules(
         .{ .name = "constraint", .module = constraint },
     });
     const parser = newModule(b, "src/parse/parser.zig", target, optimize, pyodide, &.{
+        .{ .name = "diag", .module = diag },
         .{ .name = "token", .module = token },
         .{ .name = "builder", .module = builder },
         .{ .name = "constraint", .module = constraint },
@@ -89,6 +93,7 @@ fn buildModules(
     });
     const subsumption = newModule(b, "src/cnf/subsumption.zig", target, optimize, pyodide, &.{});
     const conversion = newModule(b, "src/cnf/conversion.zig", target, optimize, pyodide, &.{
+        .{ .name = "diag", .module = diag },
         .{ .name = "builder", .module = builder },
         .{ .name = "constraint", .module = constraint },
     });
@@ -99,6 +104,7 @@ fn buildModules(
         .{ .name = "lexer", .module = lexer },
     });
     const recovery = newModule(b, "src/recovery.zig", target, optimize, pyodide, &.{
+        .{ .name = "diag", .module = diag },
         .{ .name = "builder", .module = builder },
         .{ .name = "cnf", .module = cnf },
         .{ .name = "subsumption", .module = subsumption },
@@ -107,12 +113,18 @@ fn buildModules(
         .{ .name = "constraint", .module = constraint },
     });
     const smt_reader = newModule(b, "src/smt/reader.zig", target, optimize, pyodide, &.{
+        .{ .name = "diag", .module = diag },
         .{ .name = "recovery", .module = recovery },
         .{ .name = "constraint", .module = constraint },
         .{ .name = "builder", .module = builder },
+        .{ .name = "lexer", .module = lexer },
     });
-    const featuremodel = newModule(b, "src/featuremodel.zig", target, optimize, pyodide, &.{});
+    const featuremodel = newModule(b, "src/featuremodel.zig", target, optimize, pyodide, &.{
+        .{ .name = "diag", .module = diag },
+        .{ .name = "lexer", .module = lexer },
+    });
     const legacy_writer = newModule(b, "src/legacy_writer.zig", target, optimize, pyodide, &.{
+        .{ .name = "diag", .module = diag },
         .{ .name = "featuremodel", .module = featuremodel },
         .{ .name = "lexer", .module = lexer },
         .{ .name = "parser", .module = parser },
@@ -122,6 +134,7 @@ fn buildModules(
         .{ .name = "conversion", .module = conversion },
     });
     const pipeline = newModule(b, "src/pipeline.zig", target, optimize, pyodide, &.{
+        .{ .name = "diag", .module = diag },
         .{ .name = "parser", .module = parser },
         .{ .name = "cnf", .module = cnf },
         .{ .name = "constraint", .module = constraint },
@@ -130,8 +143,16 @@ fn buildModules(
         .{ .name = "lexer", .module = lexer },
     });
 
+    const model_json = newModule(b, "src/model_json.zig", target, optimize, pyodide, &.{
+        .{ .name = "parser", .module = parser },
+        .{ .name = "builder", .module = builder },
+        .{ .name = "constraint", .module = constraint },
+        .{ .name = "lexer", .module = lexer },
+    });
+
     return .{
         .term = term,
+        .diag = diag,
         .token = token,
         .lexer = lexer,
         .constraint = constraint,
@@ -146,13 +167,16 @@ fn buildModules(
         .legacy_writer = legacy_writer,
         .recovery = recovery,
         .pipeline = pipeline,
+        .model_json = model_json,
     };
 }
 
 /// The imports `src/capi.zig` needs -- shared by the native shared library
 /// and the Pyodide (wasm32-emscripten) static archive below.
-fn capiImports(mods: Modules) [13]Import {
+fn capiImports(mods: Modules) [15]Import {
     return .{
+        .{ .name = "model_json", .module = mods.model_json },
+        .{ .name = "diag", .module = mods.diag },
         .{ .name = "lexer", .module = mods.lexer },
         .{ .name = "parser", .module = mods.parser },
         .{ .name = "builder", .module = mods.builder },
@@ -227,7 +251,7 @@ fn buildJsLib(b: *std.Build, optimize: std.builtin.Optimize) void {
     const install_dir: std.Build.InstallDir = .{ .custom = "js" };
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(exe.getEmittedBin(), install_dir, "uvlparser.wasm").step);
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path("js/uvlparser.mjs"), install_dir, "uvlparser.mjs").step);
-    b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path("js/uvlparser.d.ts"), install_dir, "uvlparser.d.ts").step);
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path("js/uvlparser.d.mts"), install_dir, "uvlparser.d.mts").step);
 }
 
 pub fn build(b: *std.Build) void {
@@ -367,6 +391,7 @@ pub fn build(b: *std.Build) void {
         test_mods.legacy_writer,
         test_mods.recovery,
         test_mods.pipeline,
+        test_mods.model_json,
     };
     for (test_modules) |m| {
         const t = b.addTest(.{ .root_module = m });

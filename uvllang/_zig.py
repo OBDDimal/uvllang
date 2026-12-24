@@ -182,7 +182,11 @@ def _load_lib():
             ctypes.POINTER(ctypes.c_size_t),
         ]
 
-    for name in ("uvl_featureide_to_uvl", "uvl_sxfm_to_uvl"):
+    for name in (
+        "uvl_featureide_to_uvl",
+        "uvl_sxfm_to_uvl",
+        "uvl_quote_keywords",
+    ):
         fn = getattr(lib, name)
         fn.restype = ctypes.c_int32
         fn.argtypes = [
@@ -596,6 +600,16 @@ def _convert_to_uvl(fn, data: bytes) -> str:
     rc = fn(data, len(data), ctypes.byref(out_ptr), ctypes.byref(out_len))
     _check(lib, rc)
     return _take_buffer(lib, out_ptr, out_len).decode("utf-8")
+
+
+def quote_keyword_names(source: str) -> str:
+    """`source` with every keyword that can only be a name in quotes. Source the
+    Zig lexer cannot read comes back unchanged, for the caller's parser to
+    report."""
+    try:
+        return _convert_to_uvl(_get_lib().uvl_quote_keywords, source.encode("utf-8"))
+    except ValueError:
+        return source
 
 
 def featureide_to_uvl(xml_bytes: bytes) -> str:

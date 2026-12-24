@@ -86,7 +86,7 @@ A native binary (`parser/zig-out/bin/any2uvl`) that recovers a UVL feature model
 
 > **Info:**: For now (until v0.6.0), we only support "legacy" feature-model that do not mix mandatory/optional children with children in or- and alternative-groups. Therefore, a recovered feature has at most one group, where the input had more, the others are written as constraints. Logically equivalence is preserved.
 
-**FeatureIDE XML** (`<featureModel>`/`<extendedFeatureModel>`) and **SXFM** (S.P.L.O.T., `<feature_model>`) files are detected by content as well. They already contain the hierarchy, so nothing is recovered: the tree is converted directly (`--optimize`/`--byname` are ignored). Group cardinalities in SXFM that mean `or`/`alternative` become those groups, other ranges become a UVL group cardinality (e.g., `[2..3]`). FeatureIDE `abstract` is kept as `{abstract}` and `<attribute>`s that carry a value as UVL attributes. Hidden flags, descriptions, properties, and tags are dropped. A group must be the only thing under its feature, so SXFM that puts a group next to other children, or has several groups on one feature, is rejected with an error naming the feature. Repeated SXFM display names (IDs are what's unique) become `Name_1`, ...
+**FeatureIDE XML** (`<featureModel>`/`<extendedFeatureModel>`) and **SXFM** (S.P.L.O.T., `<feature_model>`) files are detected by content as well. They already contain the hierarchy, so nothing is recovered: the tree is converted directly (`--optimize`/`--byname` are ignored). Group cardinalities in SXFM that mean `or`/`alternative` become those groups, other ranges become a UVL group cardinality (e.g., `[2..3]`). FeatureIDE `abstract` is kept as `{abstract}` and `<attribute>`s that carry a value as UVL attributes. Hidden flags, descriptions, properties, and tags are dropped. A group must be the only thing under its feature, so SXFM that puts a group next to other children, or has several groups on one feature, is rejected with an error naming the feature. Feature names must be unique: a repeated SXFM display name is an error, even if the IDs differ.
 
 > **Info:** Subject to change with the changes in v0.6.0
 
@@ -147,6 +147,10 @@ model.feature_tree     # nested dict, rooted at the model's root feature:
                         # each entry in "mandatory"/"optional"/a group's "members" shaped
                         # the same way. None if the model has no root feature
 ```
+
+## Type keywords as names
+
+`Boolean`, `Integer`, `Real` and `String` are common feature names. Where no type can stand, they are read as names, in all backends, and written back quoted: a feature `Integer`, an attribute key, or `A => String` in a constraint. `Integer x` is still a typed feature. Every other keyword has to be quoted to be a name. Upstream UVL rejects these names without quotes.
 
 ## Non-Boolean Constructs
 
@@ -242,19 +246,63 @@ Independent of Pyodide, the same C ABI can be built as a self-contained `wasm32-
 
 ```bash
 cd parser
-zig build -Djs=true          # -> zig-out/js/{uvlparser.wasm,uvlparser.mjs,uvlparser.d.ts}
+zig build -Djs=true          # -> zig-out/js/{uvlparser.wasm,uvlparser.mjs,uvlparser.d.mts}
 ```
 
 ```js
 import { UvlParser } from "./uvlparser.mjs";
-const uvl = await UvlParser.load(new URL("./uvlparser.wasm", import.meta.url));
+const loaded = await UvlParser.load(new URL("./uvlparser.wasm", import.meta.url));
+if (!loaded.ok) throw new Error(loaded.error.message);
+const uvl = loaded.value;
 
-const { dimacs, nonBoolean } = uvl.sourceToCnf(uvlSource);  // UVL -> DIMACS
-const smt = uvl.sourceToSmt(uvlSource);                     // UVL -> SMT-LIB 2
-const model = uvl.anyToUvl(text);  // DIMACS / SMT-LIB / FeatureIDE XML / SXFM -> UVL
+const cnf = uvl.sourceToCnf(uvlSource);   // UVL -> DIMACS
+const smt = uvl.sourceToSmt(uvlSource);   // UVL -> SMT-LIB 2
+const model = uvl.anyToUvl(text);         // DIMACS / SMT-LIB / FeatureIDE XML / SXFM -> UVL
+
+if (cnf.ok) use(cnf.value.dimacs, cnf.value.nonBoolean, cnf.warnings);
+else show(cnf.error.code, cnf.error.message);
 ```
 
-`dimacsToUvl`, `smtToUvl`, `featureideToUvl` and `sxfmToUvl` are available individually too. The wasm module is built `-Doptimize=small` unless `-Djs-fast=true` is passed alongside `-Doptimize=...`. Only the text-in/text-out pipeline is exposed (no Lark/ANTLR backends).
+Neither `load` nor any conversion throws: each returns `{ ok: true, value, warnings }` or `{ ok: false, error: { code, message } }`. `warnings` is a list of `{ code, message }` for what was dropped or changed, the same things the CLIs print on stderr.
+
+`dimacsToUvl`, `smtToUvl`, `featureideToUvl` and `sxfmToUvl` are available individually too. `sourceToCnf` also returns `variables` (the names, index = id - 1) and `clauses`.
+
+### Errors and warnings
+
+Both have a `code` and a `message`. Where they are known they also have `feature`, the name of the feature concerned, and `line`, 1-based in the text you passed in. Summary warnings (such as the number of dropped descriptions) have neither.
+
+`=>` and `<=>` are left-associative, as in the UVL grammar: `A => B => C` is `(A => B) => C`.
+
+### Boolean level only
+
+```js
+const loaded = await UvlParser.load(wasmUrl, { booleanOnly: true });
+```
+
+Such a parser accepts and returns only models at the Boolean level. Anything above it gives a `not_boolean` error that names the construct: a group or feature cardinality, a `constraint`/`constraints` attribute, or a constraint with a comparison or an attribute reference. So do features of type `Integer`, `Real` or `String`, and imports, as imported models are not loaded. `Boolean` features and value attributes are allowed.
+
+### Model as JSON
+
+To read or edit a model without parsing UVL, `parse(uvlSource)` (or `parseFeatureide(xml)`, `parseSxfm(text)`) returns it as a plain object, and `toUvl(model)` writes it back:
+
+```js
+const model = uvl.parse(source).value;
+model.root.groups[0].features[0].abstract = true;
+const written = uvl.toUvl(model);   // { ok, value: "features\n ...", warnings }
+```
+
+```jsonc
+{
+  "namespace": null, "includes": [], "imports": [],
+  "root": {
+    "name": "My Shop", "abstract": false, "attributes": [{ "key": "price", "value": "1.50" }],
+    "groups": [{ "kind": "optional", "features": [{ "name": "B", "abstract": false, "attributes": [], "groups": [] }] }]
+  },
+  "constraints": [{ "text": "B => !\"My Shop\"", "ast": { "op": "=>", "args": [{ "feature": "B" }, { "op": "!", "args": [{ "feature": "My Shop" }] }] } }]
+}
+```
+
+Features also carry `type` and `cardinality` (`{min, max}`, `max: null` for `*`) where declared. Group kinds are `mandatory`, `optional`, `or`, `alternative` and `cardinality` (with `min`, `max`). Names are unquoted; attribute values, `namespace`, `includes` and `imports` are UVL source text. `toUvl` writes constraints from `ast` and ignores `text`, and it fails instead of producing invalid UVL. A feature of an imported model (`import.Feature`) has `reference: ["import", "Feature"]` instead of `name`, and so has a use of it in a constraint. Comments and layout are not kept. `uvlparser.d.mts` has the full types; TypeScript picks them up by itself. The wasm module is built `-Doptimize=small` unless `-Djs-fast=true` is passed alongside `-Doptimize=...`. Only the text-in/text-out pipeline is exposed (no Lark/ANTLR backends).
 
 ## Pyodide / WebAssembly
 

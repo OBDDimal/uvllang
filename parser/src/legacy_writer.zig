@@ -27,6 +27,7 @@
 //! namespace data-type key value/>` children of the feature.
 
 const std = @import("std");
+const diag = @import("diag");
 const Allocator = std.mem.Allocator;
 const lexer = @import("lexer");
 const parser = @import("parser");
@@ -112,9 +113,9 @@ const Ctx = struct {
 
     fn warnDropped(self: *const Ctx) void {
         const b = self.b;
-        if (b.typed_feature_count > 0) std.debug.print("Info: uvl2old: {d} typed feature(s) written as plain features\n", .{b.typed_feature_count});
-        if (self.format == .sxfm and b.attributed_feature_count > 0) std.debug.print("Info: uvl2old: attributes of {d} feature(s) dropped (SXFM has none)\n", .{b.attributed_feature_count});
-        if (b.cardinality_feature_count > 0) std.debug.print("Warning: uvl2old: {d} feature cardinality annotation(s) above 1 dropped (pass --conversion --risky to write the clones)\n", .{b.cardinality_feature_count});
+        if (b.typed_feature_count > 0) diag.warn(.unsupported_construct, .{}, "Info: uvl2old: ", "{d} typed feature(s) written as plain features", .{b.typed_feature_count});
+        if (self.format == .sxfm and b.attributed_feature_count > 0) diag.warn(.dropped_attribute, .{}, "Info: uvl2old: ", "attributes of {d} feature(s) dropped (SXFM has none)", .{b.attributed_feature_count});
+        if (b.cardinality_feature_count > 0) diag.warn(.dropped_cardinality, .{}, "Warning: uvl2old: ", "{d} feature cardinality annotation(s) above 1 dropped (pass " ++ diag.names.conversion_risky ++ " to write the clones)", .{b.cardinality_feature_count});
     }
 
     /// The Boolean constraints as ASTs; non-Boolean ones are reported and
@@ -126,7 +127,7 @@ const Ctx = struct {
             if (info.node) |n| {
                 try nodes.append(self.alloc, n);
             } else {
-                std.debug.print("Warning: uvl2old: dropping non-Boolean constraint at line {d}: {s}\n", .{ info.text_line, info.text });
+                diag.warn(.dropped_constraint, .{ .line = info.text_line }, "Warning: uvl2old: ", "dropping non-Boolean constraint at line {d}: {s}", .{ info.text_line, info.text });
             }
         }
         if (encode_cardinality) {
@@ -136,15 +137,15 @@ const Ctx = struct {
                 for (self.b.cardinality_groups.items) |cg| {
                     try conversion.emitCardinalityGroupClauses(self.alloc, cg, &self.ids, &self.extra_clauses);
                 }
-                if (n > 0) std.debug.print("Info: uvl2old: {d} group cardinality range(s) converted to constraints\n", .{n});
+                if (n > 0) diag.print("Info: uvl2old: {d} group cardinality range(s) converted to constraints\n", .{n});
             } else if (n > 0) {
-                std.debug.print("Warning: uvl2old: {d} group(s) use a cardinality range ([i..j]) that FeatureIDE XML cannot express; the bound is not written (pass --conversion to encode it as constraints)\n", .{n});
+                diag.warn(.dropped_cardinality, .{}, "Warning: uvl2old: ", "{d} group(s) use a cardinality range ([i..j]) that FeatureIDE XML cannot express; the bound is not written (pass " ++ diag.names.conversion ++ " to encode it as constraints)", .{n});
             }
         }
         if (self.conversion) {
             try conversion.emitFeatureLocalConstraintClauses(self.alloc, self.b.feature_local_constraints.items, &self.ids, &self.extra_clauses);
         } else if (self.b.constraint_attribute_count > 0) {
-            std.debug.print("Warning: uvl2old: {d} feature-local `constraint` attribute(s) dropped (pass --conversion to convert them)\n", .{self.b.constraint_attribute_count});
+            diag.warn(.dropped_constraint, .{}, "Warning: uvl2old: ", "{d} feature-local `constraint` attribute(s) dropped (pass " ++ diag.names.conversion ++ " to convert them)", .{self.b.constraint_attribute_count});
         }
     }
 
@@ -253,18 +254,19 @@ const Ctx = struct {
     fn fideAttrs2(self: *Ctx, info: *const HInfo, quiet: bool) !std.ArrayList(FideAttr) {
         var out = std.ArrayList(FideAttr).empty;
         for (info.attributes.items) |a| {
-            if (std.mem.eql(u8, a.key, "abstract")) continue;
+            const key = std.mem.trim(u8, a.key, "\""); // a quoted name
+            if (std.mem.eql(u8, key, "abstract")) continue;
             const v = a.value;
             if (v.len >= 2 and (v[0] == '\'' or v[0] == '"') and v[v.len - 1] == v[0]) {
-                try out.append(self.alloc, .{ .key = a.key, .type_name = "string", .value = v[1 .. v.len - 1] });
+                try out.append(self.alloc, .{ .key = key, .type_name = "string", .value = v[1 .. v.len - 1] });
             } else if (std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "false")) {
-                try out.append(self.alloc, .{ .key = a.key, .type_name = "boolean", .value = v });
+                try out.append(self.alloc, .{ .key = key, .type_name = "boolean", .value = v });
             } else if (std.fmt.parseInt(i64, v, 10)) |_| {
-                try out.append(self.alloc, .{ .key = a.key, .type_name = "long", .value = v });
+                try out.append(self.alloc, .{ .key = key, .type_name = "long", .value = v });
             } else |_| if (std.fmt.parseFloat(f64, v)) |_| {
-                try out.append(self.alloc, .{ .key = a.key, .type_name = "double", .value = v });
+                try out.append(self.alloc, .{ .key = key, .type_name = "double", .value = v });
             } else |_| {
-                if (!quiet) std.debug.print("Warning: uvl2old: dropping attribute '{s}' with a non-scalar value\n", .{a.key});
+                if (!quiet) diag.warn(.dropped_attribute, .{}, "Warning: uvl2old: ", "dropping attribute '{s}' with a non-scalar value", .{a.key});
             }
         }
         return out;
@@ -390,7 +392,7 @@ const Ctx = struct {
             const cls = constraint.generateClauses(self.alloc, &self.ids, node) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    std.debug.print("Warning: uvl2old: dropping a constraint over an unknown feature\n", .{});
+                    diag.warn(.dropped_constraint, .{}, "Warning: uvl2old: ", "dropping a constraint over an unknown feature", .{});
                     continue;
                 },
             };

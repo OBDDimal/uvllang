@@ -7,6 +7,8 @@
 //! `uvl_free_buffer`.
 
 const std = @import("std");
+const diag = @import("diag");
+const model_json = @import("model_json");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const lexer = @import("lexer");
@@ -81,25 +83,65 @@ const StatusCode = enum(i32) {
     unknown_feature = 3,
     out_of_memory = 5,
     invalid_input = 6,
+    not_boolean = 7,
 };
 
 /// Sets the message for a failed CNF conversion, naming the construct.
-fn setConversionError(name: []const u8, err: anyerror) void {
+/// The exported function a message comes from, for the native callers. JS
+/// callers never see these names.
+fn from(comptime name: []const u8) []const u8 {
+    return if (diag.collects) "" else name ++ ": ";
+}
+
+/// What `err` means, in words: its name natively, a phrase in the JS build.
+/// `what` names the format of the input.
+const Problem = struct {
+    err: anyerror,
+    what: []const u8 = "UVL",
+
+    pub fn format(self: Problem, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (!diag.collects) return w.print("{t}", .{self.err});
+        switch (self.err) {
+            error.InvalidInput => try w.print("the input is not valid {s}", .{self.what}),
+            error.NoHeader => try w.writeAll("the input has no `p cnf` header"),
+            error.NoFeatures => try w.writeAll("the input declares no features"),
+            error.NoRoot => try w.writeAll("the input has no root feature"),
+            // `UnexpectedToken` -> `unexpected token`
+            else => for (@errorName(self.err), 0..) |c, i| {
+                if (std.ascii.isUpper(c) and i > 0) try w.writeByte(' ');
+                try w.writeByte(std.ascii.toLower(c));
+            },
+        }
+    }
+};
+
+/// ` near line N` for a syntax error in the caller's own text.
+fn nearLine(err: anyerror) lexer.Near {
+    return .{ .err = if (diag.inputLines()) err else error.Unknown };
+}
+
+/// An error with the words for it: natively `name: Error: detail`, in the JS
+/// build the detail alone.
+fn setDetailedError(comptime name: []const u8, err: anyerror, what: []const u8, detail: []const u8) void {
+    if (!diag.collects) return setError(name ++ ": {t}: {s}", .{ err, detail });
+    if (detail.len > 0) return setError("{s}", .{detail});
+    setError("{f}", .{Problem{ .err = err, .what = what }});
+}
+
+fn setConversionError(comptime name: []const u8, err: anyerror) void {
     switch (err) {
-        error.NeedsRisky => setError("{s}: converting {s} can blow up; set risky to do it anyway", .{ name, conversion.diagnostic() }),
-        error.EnumerationTooLarge => setError("{s}: {s}", .{ name, conversion.diagnostic() }),
-        else => if (parser.expand.describe(err)) |text| setError("{s}: {s}", .{ name, text }) else setSyntaxError(name, err),
+        error.NeedsRisky => setError("{s}converting {s} can blow up; set risky to do it anyway", .{ from(name), conversion.diagnostic() }),
+        error.EnumerationTooLarge => setError("{s}{s}", .{ from(name), conversion.diagnostic() }),
+        else => if (parser.expand.describe(err)) |text| setError("{s}{s}", .{ from(name), text }) else setSyntaxError(name, err),
     }
 }
 
 /// A parse error with the problem `parseModel` found, or the line of a syntax error.
-fn setSyntaxError(name: []const u8, err: anyerror) void {
+fn setSyntaxError(comptime name: []const u8, err: anyerror) void {
+    if (lexer.errorLine(err)) |n| diag.locate(.{ .line = n });
     const detail = parser.diagnostic();
-    if (detail.len > 0) {
-        setError("{s}: {t}: {s}", .{ name, err, detail });
-    } else {
-        setError("{s}: {t}{f}", .{ name, err, lexer.Near{ .err = err } });
-    }
+    if (detail.len > 0) return setDetailedError(name, err, "UVL", detail);
+    setError("{s}{f}{f}", .{ from(name), Problem{ .err = err }, nearLine(err) });
 }
 
 fn statusForError(err: anyerror) StatusCode {
@@ -144,7 +186,7 @@ fn sourceToCnfImpl(
         if (simplified.removed_by_subsumption > 0) pipeline.dbgPrint("Info: Removed {d} clause(s) via subsumption\n", .{simplified.removed_by_subsumption});
         if (simplified.literals_removed_by_ssr > 0) pipeline.dbgPrint("Info: Removed {d} literal(s) via self-subsuming resolution\n", .{simplified.literals_removed_by_ssr});
         if (simplified.tautologies_removed > 0) pipeline.dbgPrint("Info: Removed {d} tautological clause(s)\n", .{simplified.tautologies_removed});
-        if (simplified.unsat) pipeline.dbgPrint("Warning: formula is UNSAT (constraints are contradictory)\n", .{});
+        if (simplified.unsat) diag.warn(.unsatisfiable, .{}, "Warning: ", "formula is UNSAT (constraints are contradictory)", .{});
         out_clauses = simplified.clauses;
     }
 
@@ -194,6 +236,41 @@ export fn uvl_set_limits(max_clauses: u32, max_instances: u32) callconv(.c) void
     builder_mod.setLimits(max_clauses, max_instances);
 }
 
+/// Forgets the warnings of earlier calls (standalone JS build, see diag.zig).
+export fn uvl_clear_warnings() callconv(.c) void {
+    diag.clear();
+}
+
+/// The warnings since `uvl_clear_warnings` as a JSON array of
+/// `{code, message}`, to be released with `uvl_free_buffer`. Empty except in
+/// the standalone JS build; the others print them on stderr.
+export fn uvl_warnings(out_ptr: *[*]const u8, out_len: *usize) callconv(.c) i32 {
+    var aw = std.Io.Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    diag.writeJson(&aw.writer) catch return @backingInt(StatusCode.out_of_memory);
+    const owned = aw.toOwnedSlice() catch return @backingInt(StatusCode.out_of_memory);
+    out_ptr.* = owned.ptr;
+    out_len.* = owned.len;
+    return @backingInt(StatusCode.ok);
+}
+
+/// Where the last error is, as JSON, see diag.zig (standalone JS build).
+export fn uvl_error_location(out_ptr: *[*]const u8, out_len: *usize) callconv(.c) i32 {
+    var aw = std.Io.Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    diag.writeErrorJson(&aw.writer) catch return @backingInt(StatusCode.out_of_memory);
+    const owned = aw.toOwnedSlice() catch return @backingInt(StatusCode.out_of_memory);
+    out_ptr.* = owned.ptr;
+    out_len.* = owned.len;
+    return @backingInt(StatusCode.ok);
+}
+
+/// Leaves line numbers out of the warnings and errors until the next
+/// `uvl_clear_warnings`: for reading text the library generated itself.
+export fn uvl_input_lines_off() callconv(.c) void {
+    diag.inputLinesOff();
+}
+
 /// Switches the warnings about the model (vector attributes, imports, ...) on
 /// or off on this thread. They are on by default.
 export fn uvl_set_parse_warnings(on: u8) callconv(.c) void {
@@ -229,6 +306,159 @@ export fn uvl_source_to_smt(
     defer arena_state.deinit();
     sourceToSmtImpl(arena_state.allocator(), src_ptr[0..src_len], risky != 0, out_ptr, out_len) catch |err| {
         setConversionError("uvl_source_to_smt", err);
+        return @backingInt(statusForError(err));
+    };
+    return @backingInt(StatusCode.ok);
+}
+
+fn sourceToJsonImpl(alloc: Allocator, source: []const u8, out_ptr: *[*]const u8, out_len: *usize) !void {
+    const tokens = try lexer.tokenize(alloc, source);
+    const parsed = try parser.parseModel(alloc, tokens);
+    var aw = std.Io.Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    try model_json.write(alloc, &parsed, &aw.writer);
+    const owned = try aw.toOwnedSlice();
+    out_ptr.* = owned.ptr;
+    out_len.* = owned.len;
+}
+
+/// UVL source to the whole model as JSON, see model_json.zig. Nothing is
+/// dropped, so the warnings about what conversions drop are off.
+export fn uvl_source_to_json(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    out_ptr: *[*]const u8,
+    out_len: *usize,
+) callconv(.c) i32 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    parser.keeps_whole_model = true;
+    defer parser.keeps_whole_model = false;
+    sourceToJsonImpl(arena_state.allocator(), src_ptr[0..src_len], out_ptr, out_len) catch |err| {
+        setSyntaxError("uvl_source_to_json", err);
+        return @backingInt(statusForError(err));
+    };
+    return @backingInt(StatusCode.ok);
+}
+
+/// The first construct above the Boolean level, written to the last error:
+/// what `uvl2cnf --loud` refuses (`NonBooleanCounts.isThreatening`), features
+/// of type `Integer`, `Real` or `String`, whose values are part of a
+/// configuration, and imports, as the imported models are not loaded. Value
+/// attributes do not count: they constrain nothing by themselves.
+fn isBooleanImpl(alloc: Allocator, source: []const u8) !bool {
+    const tokens = try lexer.tokenize(alloc, source);
+    const parsed = try parser.parseModel(alloc, tokens);
+    if (parsed.imports.len > 0) {
+        setError("not at the Boolean level: the model imports '{s}', and imported models are not loaded", .{parsed.imports[0].name});
+        return false;
+    }
+    for (parsed.builder.ordered_features.items) |name| {
+        const type_name = parsed.builder.hierarchy.get(name).?.feature_type orelse continue;
+        if (std.mem.eql(u8, type_name, "Boolean")) continue;
+        diag.locate(.{ .feature = name });
+        setError("not at the Boolean level: feature '{s}' has the type {s}", .{ std.mem.trim(u8, name, "\""), type_name });
+        return false;
+    }
+    const result = try parser.expand.run(alloc, &parsed, false);
+    const b = &result.builder;
+    if (b.cardinality_groups.items.len > 0) {
+        const parent = b.cardinality_groups.items[0].parent;
+        diag.locate(.{ .feature = parent });
+        setError("not at the Boolean level: the group below '{s}' has a cardinality", .{parent});
+    } else if (b.cardinality_feature_count > 0) {
+        for (parsed.builder.ordered_features.items) |name| {
+            const range = parsed.builder.hierarchy.get(name).?.cardinality orelse continue;
+            if ((range.max orelse 2) <= 1) continue;
+            diag.locate(.{ .feature = name });
+            break;
+        }
+        setError("not at the Boolean level: {d} feature(s) have a cardinality above 1", .{b.cardinality_feature_count});
+    } else if (b.constraint_attribute_count > 0) {
+        if (b.feature_local_constraints.items.len > 0) {
+            const local = b.feature_local_constraints.items[0];
+            diag.locate(.{ .feature = local.feature, .line = local.text_line });
+        }
+        setError("not at the Boolean level: {d} `constraint`/`constraints` attribute(s)", .{b.constraint_attribute_count});
+    } else for (result.constraints) |c| {
+        if (c.node != null or !(c.saw_dot or c.saw_comparison)) continue;
+        diag.locate(.{ .line = c.text_line });
+        setError("not at the Boolean level: line {d}: '{s}'", .{ c.text_line, std.mem.trim(u8, c.text, " \t\r\n") });
+        break;
+    } else return true;
+    return false;
+}
+
+/// Succeeds, with an empty result, if the UVL source is at the Boolean level.
+export fn uvl_check_boolean(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    out_ptr: *[*]const u8,
+    out_len: *usize,
+) callconv(.c) i32 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    parser.keeps_whole_model = true;
+    defer parser.keeps_whole_model = false;
+    const boolean = isBooleanImpl(arena_state.allocator(), src_ptr[0..src_len]) catch |err| {
+        setSyntaxError("uvl_check_boolean", err);
+        return @backingInt(statusForError(err));
+    };
+    if (!boolean) return @backingInt(StatusCode.not_boolean);
+    out_ptr.* = "";
+    out_len.* = 0;
+    return @backingInt(StatusCode.ok);
+}
+
+fn jsonToUvlImpl(alloc: Allocator, json: []const u8, out_ptr: *[*]const u8, out_len: *usize) !void {
+    var aw = std.Io.Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    try model_json.toUvl(alloc, json, &aw.writer);
+    // Never hand out text that is not UVL: this also checks the references.
+    const tokens = try lexer.tokenize(alloc, aw.written());
+    _ = try parser.parseModel(alloc, tokens);
+    const owned = try aw.toOwnedSlice();
+    out_ptr.* = owned.ptr;
+    out_len.* = owned.len;
+}
+
+/// The source with every keyword that can only be a name in quotes (see
+/// lexer.zig), for the Lark and ANTLR backends.
+export fn uvl_quote_keywords(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    out_ptr: *[*]const u8,
+    out_len: *usize,
+) callconv(.c) i32 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const quoted = lexer.quoteKeywordNames(arena_state.allocator(), src_ptr[0..src_len]) catch |err| {
+        setSyntaxError("uvl_quote_keywords", err);
+        return @backingInt(statusForError(err));
+    };
+    const owned = gpa.dupe(u8, quoted) catch return @backingInt(StatusCode.out_of_memory);
+    out_ptr.* = owned.ptr;
+    out_len.* = owned.len;
+    return @backingInt(StatusCode.ok);
+}
+
+/// The JSON of `uvl_source_to_json`, edited or not, back to UVL source.
+export fn uvl_json_to_uvl(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    out_ptr: *[*]const u8,
+    out_len: *usize,
+) callconv(.c) i32 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    parser.keeps_whole_model = true;
+    defer parser.keeps_whole_model = false;
+    jsonToUvlImpl(arena_state.allocator(), src_ptr[0..src_len], out_ptr, out_len) catch |err| {
+        if (model_json.lastDiagnostic().len > 0) {
+            setError("{s}{s}", .{ from("uvl_json_to_uvl"), model_json.lastDiagnostic() });
+            return @backingInt(StatusCode.invalid_input);
+        }
+        setSyntaxError("uvl_json_to_uvl", err);
         return @backingInt(statusForError(err));
     };
     return @backingInt(StatusCode.ok);
@@ -570,7 +800,7 @@ export fn uvl_dimacs_to_uvl(
     const alloc = arena_state.allocator();
 
     const text = recovery.recover(alloc, gpa, dimacs_ptr[0..dimacs_len], optimize != 0, by_name != 0) catch |err| {
-        setError("uvl_dimacs_to_uvl: {t}", .{err});
+        setError("{s}{f}", .{ from("uvl_dimacs_to_uvl"), Problem{ .err = err, .what = "DIMACS" } });
         return @backingInt(statusForError(err));
     };
 
@@ -595,7 +825,7 @@ export fn uvl_smt_to_uvl(
     const alloc = arena_state.allocator();
 
     const text = smt_reader.recoverFromSmt(alloc, gpa, smt_ptr[0..smt_len], optimize != 0, by_name != 0) catch |err| {
-        setError("uvl_smt_to_uvl: {t}", .{err});
+        setError("{s}{f}", .{ from("uvl_smt_to_uvl"), Problem{ .err = err, .what = "SMT-LIB" } });
         return @backingInt(statusForError(err));
     };
 
@@ -615,7 +845,7 @@ export fn uvl_featureide_to_uvl(
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const text = featuremodel.featureideToUvl(arena_state.allocator(), gpa, src_ptr[0..src_len]) catch |err| {
-        setError("uvl_featureide_to_uvl: {t}: {s}", .{ err, featuremodel.lastDiagnostic() });
+        setDetailedError("uvl_featureide_to_uvl", err, "FeatureIDE XML", featuremodel.lastDiagnostic());
         return @backingInt(statusForError(err));
     };
     out_ptr.* = text.ptr;
@@ -633,7 +863,7 @@ export fn uvl_sxfm_to_uvl(
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const text = featuremodel.sxfmToUvl(arena_state.allocator(), gpa, src_ptr[0..src_len]) catch |err| {
-        setError("uvl_sxfm_to_uvl: {t}: {s}", .{ err, featuremodel.lastDiagnostic() });
+        setDetailedError("uvl_sxfm_to_uvl", err, "SXFM", featuremodel.lastDiagnostic());
         return @backingInt(statusForError(err));
     };
     out_ptr.* = text.ptr;
@@ -658,7 +888,12 @@ fn uvlToLegacy(
         } else if (parser.diagnostic().len > 0) {
             setSyntaxError(name, err);
         } else {
-            setError(name ++ ": {t}{f}: {s}", .{ err, lexer.Near{ .err = err }, legacy_writer.lastDiagnostic() });
+            const detail = legacy_writer.lastDiagnostic();
+            if (diag.collects and detail.len > 0) {
+                setError("{s}", .{detail});
+            } else {
+                setError("{s}{f}{f}: {s}", .{ from(name), Problem{ .err = err }, nearLine(err), detail });
+            }
         }
         return @backingInt(statusForError(err));
     };

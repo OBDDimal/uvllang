@@ -4,6 +4,7 @@ parse() entry point uvllang.uvl.UVL calls for backend="antlr".
 """
 
 from uvllang.feature_extraction import BaseFeatureExtractor, BaseFeatureModelBuilder
+from uvllang._zig import quote_keyword_names
 
 _loaded = False
 
@@ -118,7 +119,7 @@ def parse(source):
     builder).
     """
     load()
-    input_stream = InputStream(source)
+    input_stream = InputStream(quote_keyword_names(source))
 
     lexer = uvl_custom_lexer(input_stream)
     lexer.removeErrorListeners()
