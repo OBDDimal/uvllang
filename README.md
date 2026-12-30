@@ -1,4 +1,4 @@
-<img src="logo.svg" alt="uvllang" width="100%" />
+<img src="https://raw.githubusercontent.com/OBDDimal/uvllang/main/logo.svg" alt="uvllang" width="100%" />
 
 # uvllang
 
