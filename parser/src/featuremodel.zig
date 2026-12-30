@@ -22,6 +22,8 @@
 //! instead of emitting invalid UVL.
 
 const std = @import("std");
+const diag = @import("diag");
+const lexer = @import("lexer");
 const Allocator = std.mem.Allocator;
 
 pub const Error = error{
@@ -52,6 +54,12 @@ pub fn fail(comptime err: anytype, comptime fmt: []const u8, args: anytype) @Typ
     const msg = std.fmt.bufPrint(&diagnostic_buf, fmt, args) catch diagnostic_buf[0..];
     diagnostic_len = msg.len;
     return err;
+}
+
+/// `fail` for input that cannot be read, also printed by the CLI.
+fn invalid(comptime fmt: []const u8, args: anytype) Error {
+    diag.print("Error: any2uvl: " ++ fmt ++ "\n", args);
+    return fail(error.InvalidInput, fmt, args);
 }
 
 /// FeatJAR's `FeatureModelAttributes.ATTRIBUTE_NAMESPACE`: the namespace of
@@ -90,18 +98,27 @@ const Model = struct {
     /// Constraint lines, already rendered as UVL constraint syntax.
     constraints: std.ArrayList([]const u8) = .empty,
     names: std.StringHashMap(*Feature),
+    /// Why the rule being written cannot be.
+    reason: []const u8 = "",
+    /// The unknown feature that `reason` is about, if it is about one.
+    reason_feature: ?[]const u8 = null,
+    /// How many features are `hidden` and how many descriptions there are,
+    /// neither of which UVL can express.
+    hidden: usize = 0,
+    descriptions: usize = 0,
 
     fn init(alloc: Allocator) Model {
         return .{ .alloc = alloc, .names = std.StringHashMap(*Feature).init(alloc) };
     }
 
     fn newFeature(self: *Model, raw_name: []const u8, is_abstract: bool) Error!*Feature {
-        const name = try sanitizeName(self.alloc, raw_name);
-        if (name.len == 0) return error.InvalidInput;
+        const name = try checkName(raw_name);
+        if (name.len == 0) return invalid("a feature has no name", .{});
         const gop = try self.names.getOrPut(name);
         if (gop.found_existing) {
-            std.debug.print("Error: any2uvl: duplicate feature name '{s}'\n", .{name});
-            return error.DuplicateFeature;
+            diag.locate(.{ .feature = name });
+            diag.print("Error: any2uvl: duplicate feature name '{s}'\n", .{name});
+            return fail(error.DuplicateFeature, "duplicate feature name '{s}'", .{name});
         }
         const f = try self.alloc.create(Feature);
         f.* = .{ .name = name, .abstract = is_abstract };
@@ -109,9 +126,12 @@ const Model = struct {
         return f;
     }
 
-    /// The (single) mandatory/optional group of `parent`, created on first use.
+    /// The mandatory/optional group the next child of `parent` goes into: the
+    /// last group if it has that kind, else a new one. Children keep their
+    /// order that way.
     fn plainGroup(self: *Model, parent: *Feature, kind: GroupKind) Error!*Group {
-        for (parent.groups.items) |g| if (g.kind == kind) return g;
+        const last = parent.groups.getLastOrNull();
+        if (last) |g| if (g.kind == kind) return g;
         return self.newGroup(parent, kind);
     }
 
@@ -123,60 +143,21 @@ const Model = struct {
     }
 };
 
-/// UVL names can't contain `.` (it is the attribute-access operator, even
-/// inside a quoted name), a `"` or a line break; replace them (`.` -> `_`,
-/// so `Authorize.Net` becomes `Authorize_Net`).
-/// Returns `name` itself when nothing needs replacing.
-fn sanitizeName(alloc: Allocator, name: []const u8) Allocator.Error![]const u8 {
-    var dirty = false;
-    for (name) |c| {
-        if (c == '.' or c == '"' or c == '\r' or c == '\n') dirty = true;
+/// A quoted UVL name takes anything but `"` and line breaks. Such a name is
+/// an error, not renamed.
+fn checkName(name: []const u8) Error![]const u8 {
+    if (std.mem.indexOfAny(u8, name, "\"\r\n") != null) {
+        diag.locate(.{ .feature = name });
+        diag.print("Error: any2uvl: '{s}' is not a UVL name\n", .{name});
+        return fail(error.InvalidInput, "'{s}' is not a UVL name: it contains a quote or a line break", .{name});
     }
-    if (!dirty) return name;
-    const out = try alloc.dupe(u8, name);
-    for (out) |*c| {
-        c.* = switch (c.*) {
-            '.' => '_',
-            '"' => '\'',
-            '\r', '\n' => ' ',
-            else => c.*,
-        };
-    }
-    return out;
+    return name;
 }
 
-const uvl_keywords = [_][]const u8{
-    "features",    "constraints", "namespace", "include",  "imports", "as",
-    "or",          "alternative", "mandatory", "optional", "true",    "false",
-    "cardinality", "String",      "Integer",   "Real",     "Boolean", "sum",
-    "avg",         "len",         "floor",     "ceil",
-};
-
-fn isPlainIdentifier(name: []const u8) bool {
-    if (name.len == 0 or !std.ascii.isAlphabetic(name[0])) return false;
-    for (name) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
-    }
-    for (uvl_keywords) |kw| {
-        if (std.mem.eql(u8, name, kw)) return false;
-    }
-    return true;
-}
-
-/// Writes `name` as a UVL feature reference: bare when it is a plain
-/// identifier, else `"..."`-quoted (a `"` or line break inside can't be
-/// represented in a quoted name and is replaced).
+/// Writes `name`, which `checkName` accepted, as a UVL name.
 fn writeName(w: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void {
-    if (isPlainIdentifier(name)) return w.writeAll(name);
-    try w.writeByte('"');
-    for (name) |c| {
-        try w.writeByte(switch (c) {
-            '"' => '\'',
-            '\r', '\n' => ' ',
-            else => c,
-        });
-    }
-    try w.writeByte('"');
+    if (lexer.isPlainName(name)) return w.writeAll(name);
+    try w.print("\"{s}\"", .{name});
 }
 
 fn writeIndent(w: *std.Io.Writer, depth: usize) std.Io.Writer.Error!void {
@@ -197,34 +178,28 @@ fn writeFeature(w: *std.Io.Writer, f: *const Feature, depth: usize) std.Io.Write
         for (f.attrs.items) |a| {
             if (!first) try w.writeAll(", ");
             first = false;
-            try w.print("{s} {s}", .{ a.key, a.value });
+            try writeName(w, a.key);
+            try w.print(" {s}", .{a.value});
         }
         try w.writeByte('}');
     }
     try w.writeByte('\n');
 
-    // Mandatory and optional members first, then the real groups, the
-    // same order recovery.zig's serializer uses.
-    const order = [_]GroupKind{ .mandatory, .optional, .or_group, .alternative, .cardinality };
-    for (order) |kind| {
-        for (f.groups.items) |g| {
-            if (g.members.items.len == 0) continue;
-            const eff = effectiveKind(g);
-            if (eff != kind) continue;
-            try writeIndent(w, depth + 1);
-            switch (kind) {
-                .mandatory => try w.writeAll("mandatory\n"),
-                .optional => try w.writeAll("optional\n"),
-                .or_group => try w.writeAll("or\n"),
-                .alternative => try w.writeAll("alternative\n"),
-                .cardinality => {
-                    try w.print("[{d}..", .{g.min});
-                    if (g.max) |m| try w.print("{d}", .{m}) else try w.writeByte('*');
-                    try w.writeAll("]\n");
-                },
-            }
-            for (g.members.items) |m| try writeFeature(w, m, depth + 2);
+    for (f.groups.items) |g| {
+        if (g.members.items.len == 0) continue;
+        try writeIndent(w, depth + 1);
+        switch (effectiveKind(g)) {
+            .mandatory => try w.writeAll("mandatory\n"),
+            .optional => try w.writeAll("optional\n"),
+            .or_group => try w.writeAll("or\n"),
+            .alternative => try w.writeAll("alternative\n"),
+            .cardinality => {
+                try w.print("[{d}..", .{g.min});
+                if (g.max) |m| try w.print("{d}", .{m}) else try w.writeByte('*');
+                try w.writeAll("]\n");
+            },
         }
+        for (g.members.items) |m| try writeFeature(w, m, depth + 2);
     }
 }
 
@@ -273,6 +248,8 @@ const XNode = struct {
     attrs: []const Attr = &.{},
     children: std.ArrayList(*XNode) = .empty,
     text: std.ArrayList(u8) = .empty,
+    /// Where the element starts.
+    line: u32 = 0,
 
     fn attr(self: *const XNode, key: []const u8) ?[]const u8 {
         for (self.attrs) |a| if (std.mem.eql(u8, a.name, key)) return a.value;
@@ -347,11 +324,25 @@ fn isNameChar(c: u8) bool {
 /// declarations, comments, DOCTYPE, CDATA, character/entity references and
 /// self-closing tags; does no schema or namespace processing.
 fn parseXml(alloc: Allocator, src: []const u8) Error!*XNode {
+    var i: usize = 0;
+    return parseElements(alloc, src, &i) catch |err| switch (err) {
+        error.InvalidInput => fail(error.InvalidInput, "malformed XML near line {d}", .{
+            std.mem.countScalar(u8, src[0..@min(i, src.len)], '\n') + 1,
+        }),
+        else => err,
+    };
+}
+
+/// `pos` is left at what is being read, for the error message of `parseXml`.
+fn parseElements(alloc: Allocator, src: []const u8, pos: *usize) Error!*XNode {
     var stack = std.ArrayList(*XNode).empty;
     var root: ?*XNode = null;
-    var i: usize = 0;
 
+    var i: usize = 0;
+    var line: u32 = 1;
+    var counted: usize = 0;
     while (i < src.len) {
+        pos.* = i;
         if (src[i] != '<') {
             const end = std.mem.indexOfScalarPos(u8, src, i, '<') orelse src.len;
             if (stack.items.len > 0) try appendDecoded(alloc, &stack.items[stack.items.len - 1].text, src[i..end]);
@@ -393,7 +384,9 @@ fn parseXml(alloc: Allocator, src: []const u8) Error!*XNode {
             while (j < src.len and isNameChar(src[j])) j += 1;
             if (j == name_start) return error.InvalidInput;
             const node = try alloc.create(XNode);
-            node.* = .{ .name = src[name_start..j] };
+            line += @intCast(std.mem.countScalar(u8, src[counted..i], '\n'));
+            counted = i;
+            node.* = .{ .name = src[name_start..j], .line = line };
 
             var attrs = std.ArrayList(Attr).empty;
             var self_closing = false;
@@ -437,6 +430,7 @@ fn parseXml(alloc: Allocator, src: []const u8) Error!*XNode {
             i = j;
         }
     }
+    pos.* = src.len;
     if (stack.items.len != 0) return error.InvalidInput;
     return root orelse error.InvalidInput;
 }
@@ -456,7 +450,11 @@ fn isStructNode(name: []const u8) bool {
 /// (the element's `mandatory="true"`, only meaningful under an `<and>` or a
 /// plain feature) picks the mandatory or optional group.
 fn addStructNode(model: *Model, x: *const XNode, parent: ?*Feature, parent_group: ?*Group, mandatory: bool) Error!void {
-    const name = std.mem.trim(u8, x.attr("name") orelse return error.InvalidInput, " \t\r\n");
+    const name = std.mem.trim(u8, x.attr("name") orelse {
+        diag.locate(.{ .line = x.line });
+        return invalid("line {d}: <{s}> has no `name` attribute", .{ x.line, x.name });
+    }, " \t\r\n");
+    errdefer diag.locate(.{ .feature = name, .line = x.line });
     const f = try model.newFeature(name, x.attrIsTrue("abstract"));
     if (parent) |p| {
         const g = parent_group orelse try model.plainGroup(p, if (mandatory) .mandatory else .optional);
@@ -464,6 +462,8 @@ fn addStructNode(model: *Model, x: *const XNode, parent: ?*Feature, parent_group
     } else {
         model.root = f;
     }
+
+    if (x.attrIsTrue("hidden")) model.hidden += 1;
 
     var group: ?*Group = null;
     if (std.mem.eql(u8, x.name, "or")) {
@@ -477,21 +477,29 @@ fn addStructNode(model: *Model, x: *const XNode, parent: ?*Feature, parent_group
         // FeatureIDE's extended models use `<attribute name type value>`;
         // FeatJAR (its successor) `<property namespace data-type key value>`.
         if (std.mem.eql(u8, c.name, "attribute")) {
+            errdefer diag.locate(.{ .line = c.line });
             try addAttribute(model, f, c);
             continue;
         }
         if (std.mem.eql(u8, c.name, "property")) {
+            errdefer diag.locate(.{ .line = c.line });
             if (std.mem.eql(u8, c.attr("namespace") orelse "", attr_namespace)) try addAttribute(model, f, c);
             continue;
         }
+        if (std.mem.eql(u8, c.name, "description")) model.descriptions += 1;
         if (!isStructNode(c.name)) continue; // description, property, ...
         n_struct += 1;
         try addStructNode(model, c, f, group, is_and and c.attrIsTrue("mandatory"));
     }
     // A group element without members is a leaf in UVL.
     if (n_struct == 0 and !std.mem.eql(u8, x.name, "feature")) {
-        std.debug.print("Warning: any2uvl: <{s}> '{s}' has no children, treated as a leaf feature\n", .{ x.name, name });
+        diag.warn(.empty_group, .{ .feature = name, .line = x.line }, "Warning: any2uvl: ", "<{s}> '{s}' has no children, treated as a leaf feature", .{ x.name, name });
     }
+}
+
+fn badValue(key: []const u8, value: []const u8, why: []const u8) Error {
+    diag.print("Error: any2uvl: attribute '{s}' has the value '{s}': {s}\n", .{ key, value, why });
+    return fail(error.InvalidInput, "attribute '{s}' has the value '{s}': {s}", .{ key, value, why });
 }
 
 /// FeatureIDE's extended feature models carry `<attribute name type unit
@@ -507,31 +515,28 @@ fn addAttribute(model: *Model, f: *Feature, x: *const XNode) Error!void {
     const value: []const u8 = if (std.ascii.eqlIgnoreCase(type_name, "boolean")) blk: {
         if (std.ascii.eqlIgnoreCase(raw_value, "true")) break :blk "true";
         if (std.ascii.eqlIgnoreCase(raw_value, "false")) break :blk "false";
-        return;
+        return badValue(raw_key, raw_value, "it is not a Boolean");
     } else if (std.ascii.eqlIgnoreCase(type_name, "string")) blk: {
-        var out = std.ArrayList(u8).empty;
-        try out.append(model.alloc, '\'');
-        for (raw_value) |c| try out.append(model.alloc, if (c == '\'' or c == '\n' or c == '\r') ' ' else c);
-        try out.append(model.alloc, '\'');
-        break :blk out.items;
-    } else blk: { // long / integer / double / float: keep only real numbers
+        // UVL has no escapes: a string is written between the quotes it lacks.
+        if (std.mem.indexOfAny(u8, raw_value, "\r\n") != null) return badValue(raw_key, raw_value, "it contains a line break");
+        const quote: u8 = if (std.mem.indexOfScalar(u8, raw_value, '\'') == null) '\'' else '"';
+        if (quote == '"' and std.mem.indexOfScalar(u8, raw_value, '"') != null) return badValue(raw_key, raw_value, "it contains both kinds of quote");
+        break :blk try std.fmt.allocPrint(model.alloc, "{c}{s}{c}", .{ quote, raw_value, quote });
+    } else blk: { // long / integer / double / float
         const t = std.mem.trim(u8, raw_value, " \t");
-        if (std.fmt.parseFloat(f64, t)) |_| break :blk t else |_| return;
+        _ = std.fmt.parseFloat(f64, t) catch return badValue(raw_key, raw_value, "it is not a number");
+        break :blk t;
     };
 
-    // UVL attribute keys are identifiers.
-    var key = std.ArrayList(u8).empty;
-    for (raw_key) |c| try key.append(model.alloc, if (std.ascii.isAlphanumeric(c) or c == '_') c else '_');
-    if (key.items.len == 0) return;
-    if (!std.ascii.isAlphabetic(key.items[0]) and key.items[0] != '_') try key.insert(model.alloc, 0, '_');
-    if (std.mem.eql(u8, key.items, "abstract")) return; // would shadow the flag
-    try f.attrs.append(model.alloc, .{ .key = key.items, .value = value });
+    if (raw_key.len == 0) return;
+    if (std.mem.eql(u8, raw_key, "abstract")) return; // would shadow the flag
+    try f.attrs.append(model.alloc, .{ .key = try checkName(raw_key), .value = value });
 }
 
 const FormulaError = error{ OutOfMemory, UnknownFeature, BadArity, Unsupported };
 
 fn writeFormulaList(
-    model: *const Model,
+    model: *Model,
     w: *std.Io.Writer,
     items: []const *XNode,
     sep: []const u8,
@@ -546,7 +551,7 @@ fn writeFormulaList(
 
 /// Renders a FeatureIDE formula element as UVL constraint syntax. Every
 /// compound operand is parenthesized, so no precedence reasoning is needed.
-fn writeFormula(model: *const Model, w: *std.Io.Writer, x: *const XNode, nested: bool) FormulaError!void {
+fn writeFormula(model: *Model, w: *std.Io.Writer, x: *const XNode, nested: bool) FormulaError!void {
     const wr = struct {
         fn s(ww: *std.Io.Writer, text: []const u8) FormulaError!void {
             ww.writeAll(text) catch return error.OutOfMemory;
@@ -554,9 +559,11 @@ fn writeFormula(model: *const Model, w: *std.Io.Writer, x: *const XNode, nested:
     }.s;
 
     if (std.mem.eql(u8, x.name, "var")) {
-        const name = sanitizeName(model.alloc, std.mem.trim(u8, x.text.items, " \t\r\n")) catch return error.OutOfMemory;
+        const name = std.mem.trim(u8, x.text.items, " \t\r\n");
         if (!model.names.contains(name)) {
-            std.debug.print("Warning: any2uvl: constraint references unknown feature '{s}'\n", .{name});
+            diag.print("Warning: any2uvl: constraint references unknown feature '{s}'\n", .{name});
+            model.reason_feature = name;
+            model.reason = std.fmt.allocPrint(model.alloc, "unknown feature '{s}'", .{name}) catch return error.OutOfMemory;
             return error.UnknownFeature;
         }
         writeName(w, name) catch return error.OutOfMemory;
@@ -611,7 +618,9 @@ fn writeFormula(model: *const Model, w: *std.Io.Writer, x: *const XNode, nested:
         }
         try wr(w, close);
     } else {
-        std.debug.print("Warning: any2uvl: unknown constraint element <{s}>\n", .{x.name});
+        diag.print("Warning: any2uvl: unknown constraint element <{s}>\n", .{x.name});
+        model.reason_feature = null;
+        model.reason = std.fmt.allocPrint(model.alloc, "unknown element <{s}>", .{x.name}) catch return error.OutOfMemory;
         return error.Unsupported;
     }
 }
@@ -620,12 +629,13 @@ fn addRule(model: *Model, rule: *const XNode) Error!void {
     var formulas = std.ArrayList(*XNode).empty;
     defer formulas.deinit(model.alloc);
     for (rule.children.items) |c| {
+        if (std.mem.eql(u8, c.name, "description")) model.descriptions += 1;
         if (std.mem.eql(u8, c.name, "description") or std.mem.eql(u8, c.name, "property") or
             std.mem.eql(u8, c.name, "tags")) continue;
         try formulas.append(model.alloc, c);
     }
     if (formulas.items.len != 1) {
-        std.debug.print("Warning: any2uvl: dropping a <rule> with {d} formula elements (expected 1)\n", .{formulas.items.len});
+        diag.warn(.dropped_constraint, .{ .line = rule.line }, "Warning: any2uvl: ", "dropping a <rule> with {d} formula elements (expected 1)", .{formulas.items.len});
         return;
     }
 
@@ -633,15 +643,23 @@ fn addRule(model: *Model, rule: *const XNode) Error!void {
     writeFormula(model, &aw.writer, formulas.items[0], false) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnknownFeature, error.Unsupported => {
-            std.debug.print("Warning: any2uvl: dropping a constraint that has no UVL equivalent\n", .{});
+            diag.print("Warning: any2uvl: dropping a constraint that has no UVL equivalent\n", .{});
+            diag.record(.dropped_constraint, .{ .feature = model.reason_feature, .line = rule.line }, "dropping a constraint: {s}", .{model.reason});
             return;
         },
         error.BadArity => {
-            std.debug.print("Warning: any2uvl: dropping a constraint with a wrong operand count\n", .{});
+            diag.warn(.dropped_constraint, .{ .line = rule.line }, "Warning: any2uvl: ", "dropping a constraint with a wrong operand count", .{});
             return;
         },
     };
     try model.constraints.append(model.alloc, try aw.toOwnedSlice());
+}
+
+fn warnMetadata(model: *const Model, comments: ?*const XNode) void {
+    if (model.hidden > 0) diag.warn(.dropped_metadata, .{}, "Warning: any2uvl: ", "'hidden' of {d} feature(s) is dropped", .{model.hidden});
+    if (model.descriptions > 0) diag.warn(.dropped_metadata, .{}, "Warning: any2uvl: ", "{d} description(s) are dropped", .{model.descriptions});
+    const n_comments = if (comments) |c| c.children.items.len else 0;
+    if (n_comments > 0) diag.warn(.dropped_metadata, .{}, "Warning: any2uvl: ", "{d} comment line(s) are dropped", .{n_comments});
 }
 
 /// FeatureIDE XML -> UVL text (allocated with `out_alloc`).
@@ -649,27 +667,31 @@ pub fn featureideToUvl(scratch: Allocator, out_alloc: Allocator, text: []const u
     clearDiagnostic();
     const doc = try parseXml(scratch, text);
     if (!std.mem.eql(u8, doc.name, "featureModel") and !std.mem.eql(u8, doc.name, "extendedFeatureModel"))
-        return error.InvalidInput;
+        return invalid("the document element is <{s}>, not <featureModel>", .{doc.name});
 
     var model = Model.init(scratch);
-    const struct_node = doc.child("struct") orelse return error.InvalidInput;
+    const struct_node = doc.child("struct") orelse return invalid("there is no <struct> element", .{});
     var roots: usize = 0;
     for (struct_node.children.items) |c| {
         if (!isStructNode(c.name)) continue;
         roots += 1;
         if (roots > 1) {
-            std.debug.print("Error: any2uvl: FeatureIDE model has multiple root features\n", .{});
-            return error.InvalidInput;
+            diag.print("Error: any2uvl: FeatureIDE model has multiple root features\n", .{});
+            return fail(error.InvalidInput, "the model has multiple root features", .{});
         }
         try addStructNode(&model, c, null, null, false);
     }
-    if (roots == 0) return error.NoRoot;
+    if (roots == 0) {
+        diag.print("Error: any2uvl: <struct> has no feature\n", .{});
+        return fail(error.NoRoot, "<struct> has no feature", .{});
+    }
 
     if (doc.child("constraints")) |cs| {
         for (cs.children.items) |r| {
             if (std.mem.eql(u8, r.name, "rule")) try addRule(&model, r);
         }
     }
+    warnMetadata(&model, doc.child("comments"));
     return writeUvl(scratch, out_alloc, &model);
 }
 
@@ -737,6 +759,7 @@ fn rejectMixedGroups(model: *const Model) Error!void {
             for (g.members.items) |m| try stack.append(model.alloc, m);
         }
         if (real_groups > 1 or (real_groups == 1 and plain_members > 0)) {
+            diag.locate(.{ .feature = f.name });
             return fail(error.UnsupportedStructure,
                 \\SXFM feature '{s}' has {s}. UVL allows a feature either plain mandatory/optional children or exactly one group, so this model cannot be converted. Move the group(s) under new child features in the SXFM file.
             , .{ f.name, if (real_groups > 1) "several groups" else "a group next to mandatory/optional children" });
@@ -744,27 +767,35 @@ fn rejectMixedGroups(model: *const Model) Error!void {
     }
 }
 
+/// The line of `text` that `part`, a slice of it, starts on.
+fn lineOf(text: []const u8, part: []const u8) u64 {
+    return std.mem.countScalar(u8, text[0 .. @intFromPtr(part.ptr) - @intFromPtr(text.ptr)], '\n') + 1;
+}
+
 /// SXFM -> UVL text (allocated with `out_alloc`).
 pub fn sxfmToUvl(scratch: Allocator, out_alloc: Allocator, text: []const u8) Error![]const u8 {
     clearDiagnostic();
     var tagbuf: [64]u8 = undefined;
-    const tree = sectionBody(text, "feature_tree", &tagbuf) orelse return error.InvalidInput;
+    const tree = sectionBody(text, "feature_tree", &tagbuf) orelse return invalid("there is no <feature_tree>...</feature_tree> section", .{});
 
     var model = Model.init(scratch);
     var ids = std.StringHashMap([]const u8).init(scratch); // ID -> feature name
     var stack = std.ArrayList(SxfmEntry).empty;
 
     var lines = std.mem.splitScalar(u8, tree, '\n');
+    var number = lineOf(text, tree) - 1;
     while (lines.next()) |raw_line| {
+        number += 1;
+        errdefer diag.locate(.{ .line = number });
         const line = std.mem.trimEnd(u8, raw_line, " \t\r");
         const content = std.mem.trimStart(u8, line, " \t");
         if (content.len == 0) continue;
         if (content[0] != ':') {
-            std.debug.print("Warning: any2uvl: ignoring unrecognized SXFM tree line '{s}'\n", .{content});
+            diag.warn(.ignored_input, .{ .line = number }, "Warning: any2uvl: ", "ignoring unrecognized SXFM tree line '{s}'", .{content});
             continue;
         }
         const indent = line.len - content.len;
-        if (content.len < 2) return error.InvalidInput;
+        if (content.len < 2) return invalid("line {d}: ':' is not followed by a feature or a group", .{number});
         const kind = content[1];
         const rest = std.mem.trim(u8, content[2..], " \t");
 
@@ -774,48 +805,48 @@ pub fn sxfmToUvl(scratch: Allocator, out_alloc: Allocator, text: []const u8) Err
         switch (kind) {
             'r', 'm', 'o', ' ', '\t' => {
                 const ni = splitNameId(if (kind == ' ' or kind == '\t') std.mem.trim(u8, content[1..], " \t") else rest);
-                // SXFM identifies a feature by its ID, so the same display
-                // name can legitimately occur more than once (real SPLOT
-                // models do); UVL needs unique names, so later occurrences
-                // become `Name_1`, `Name_2`, ....
-                const clean = try sanitizeName(scratch, ni.name);
-                var unique = clean;
-                var n: usize = 0;
-                while (model.names.contains(unique)) {
-                    n += 1;
-                    unique = try std.fmt.allocPrint(scratch, "{s}_{d}", .{ clean, n });
-                }
-                if (n > 0) std.debug.print("Warning: any2uvl: duplicate SXFM feature name '{s}' renamed to '{s}'\n", .{ ni.name, unique });
-                const f = try model.newFeature(unique, false);
-                try ids.put(ni.id, unique);
+                const name = try checkName(ni.name);
+                const f = try model.newFeature(name, false);
+                try ids.put(ni.id, name);
                 if (kind == 'r') {
-                    if (model.root != null) return error.InvalidInput;
+                    if (model.root != null) return invalid("line {d}: a second ':r' root", .{number});
                     model.root = f;
                 } else if (kind == ' ' or kind == '\t') {
-                    const g = (top orelse return error.InvalidInput).group orelse return error.InvalidInput;
+                    const g = (if (top) |t| t.group else null) orelse
+                        return invalid("line {d}: the group member ': {s}' is not directly under a ':g' group", .{ number, name });
                     try g.members.append(scratch, f);
                 } else {
-                    const parent = (top orelse return error.InvalidInput).feature orelse return error.InvalidInput;
+                    const parent = (if (top) |t| t.feature else null) orelse {
+                        if (top == null) return invalid("line {d}: ':{c} {s}' has no parent feature", .{ number, kind, name });
+                        return invalid("line {d}: ':{c} {s}' is placed directly inside a ':g' group, which only takes members (': name')", .{ number, kind, name });
+                    };
                     const g = try model.plainGroup(parent, if (kind == 'm') .mandatory else .optional);
                     try g.members.append(scratch, f);
                 }
                 try stack.append(scratch, .{ .indent = indent, .feature = f });
             },
             'g' => {
-                const parent = (top orelse return error.InvalidInput).feature orelse return error.InvalidInput;
+                const parent = (if (top) |t| t.feature else null) orelse
+                    return invalid("line {d}: a ':g' group is not directly under a feature", .{number});
                 const g = try model.newGroup(parent, .cardinality);
-                if (!parseCardinality(rest, g)) return error.InvalidInput;
+                if (!parseCardinality(rest, g))
+                    return invalid("line {d}: ':g {s}' has no group cardinality such as [1,*]", .{ number, rest });
                 try stack.append(scratch, .{ .indent = indent, .group = g });
             },
-            else => return error.InvalidInput,
+            else => return invalid("line {d}: '{s}' is not an SXFM line (':r', ':m', ':o', ':g' or ':')", .{ number, content }),
         }
     }
-    if (model.root == null) return error.NoRoot;
+    if (model.root == null) {
+        diag.print("Error: any2uvl: the feature tree has no ':r' root\n", .{});
+        return fail(error.NoRoot, "the feature tree has no ':r' root", .{});
+    }
     try rejectMixedGroups(&model);
 
     if (sectionBody(text, "constraints", &tagbuf)) |cs| {
         var clines = std.mem.splitScalar(u8, cs, '\n');
+        number = lineOf(text, cs) - 1;
         outer: while (clines.next()) |raw| {
+            number += 1;
             const line = std.mem.trim(u8, raw, " \t\r");
             if (line.len == 0) continue;
             // `label:literal or literal ...`
@@ -837,7 +868,7 @@ pub fn sxfmToUvl(scratch: Allocator, out_alloc: Allocator, text: []const u8) Err
                     id = std.mem.trimStart(u8, id[1..], " \t");
                 }
                 const name = ids.get(id) orelse {
-                    std.debug.print("Warning: any2uvl: dropping SXFM constraint referencing unknown ID '{s}'\n", .{id});
+                    diag.warn(.dropped_constraint, .{ .line = number }, "Warning: any2uvl: ", "dropping SXFM constraint referencing unknown ID '{s}'", .{id});
                     continue :outer;
                 };
                 if (!first) aw.writer.writeAll(" | ") catch return error.OutOfMemory;
@@ -920,8 +951,9 @@ test "FeatureIDE: tree, groups, abstract and constraints" {
     ;
     const out = try featureideToUvl(a, a, xml);
     try expectContains(out, "Car {abstract}");
-    try expectContains(out, "        mandatory\n            Body\n            Gearbox\n");
-    try expectContains(out, "        optional\n            Ports\n                or\n                    USB\n                    CD\n            \"Radio & TV\"\n");
+    // Children keep their order: a group per run of the same kind.
+    try expectContains(out, "        mandatory\n            Body\n        optional\n            Ports\n                or\n                    USB\n                    CD\n        mandatory\n            Gearbox\n");
+    try expectContains(out, "        optional\n            \"Radio & TV\"\n");
     try expectContains(out, "                alternative\n                    Manual\n                    Auto\n");
     try expectContains(out, "    USB => Gearbox\n");
     try expectContains(out, "    !(CD & Manual)\n");
@@ -975,10 +1007,9 @@ test "SXFM: tree, cardinality groups and CNF constraints" {
         "</constraints>\n" ++
         "</feature_model>\n";
     const out = try sxfmToUvl(a, a, sxfm);
-    try expectContains(out, "    Root\n        mandatory\n            Base\n            Alts\n                alternative\n                    Alt1\n                    Alt2\n");
+    try expectContains(out, "    Root\n        mandatory\n            Base\n        optional\n            \"Opt Feature\"\n        mandatory\n            Alts\n                alternative\n                    Alt1\n                    Alt2\n");
     try expectContains(out, "            Ors\n                or\n                    Or1\n                    Or2\n");
     try expectContains(out, "            Cards\n                [2..3]\n                    C1\n                        optional\n                            Deep\n                    C2\n                    C3\n");
-    try expectContains(out, "        optional\n            \"Opt Feature\"\n");
     try expectContains(out, "    !Alt1 | Or1\n    Base\n");
     try std.testing.expect(std.mem.indexOf(u8, out, "zzz") == null);
 }

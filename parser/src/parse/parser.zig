@@ -1,4 +1,5 @@
 const std = @import("std");
+const diag = @import("diag");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const tok = @import("token");
@@ -193,6 +194,10 @@ fn parseValue(p: *P) ParseError![]const u8 {
     };
 }
 
+fn noteAttribute(p: *P, b: *Builder, feature_name: []const u8, a: builder_mod.SourceAttribute) !void {
+    try b.hierarchy.getPtr(feature_name).?.written.append(p.alloc, a);
+}
+
 /// attribute: value_attribute | constraint_attribute
 /// Only value attributes are recorded. Constraint attributes are kept in
 /// `feature_local_constraints`.
@@ -203,10 +208,13 @@ fn parseAttribute(p: *P, b: *Builder, feature_name: []const u8) ParseError!void 
             const line = p.cur().line;
             const text = try skipUntilCommaOrRbrace(p);
             b.constraint_attribute_count += 1;
+            const first = b.feature_local_constraints.items.len;
             try extractFeatureLocalConstraint(p, b, feature_name, text, line);
+            try noteAttribute(p, b, feature_name, .{ .constraints = .{ .first = first, .count = 1, .is_list = false } });
         },
         .constraints_key => {
             _ = p.advance();
+            const first = b.feature_local_constraints.items.len;
             if (p.check(.lbrack)) {
                 const line = p.cur().line;
                 const text = try skipBalanced(p);
@@ -216,22 +224,27 @@ fn parseAttribute(p: *P, b: *Builder, feature_name: []const u8) ParseError!void 
                 }
             }
             b.constraint_attribute_count += 1;
+            try noteAttribute(p, b, feature_name, .{ .constraints = .{ .first = first, .count = b.feature_local_constraints.items.len - first, .is_list = true } });
         },
         else => {
             // value_attribute: key value?. A bare key is not recorded.
             if (!isReferenceStart(p.cur().kind)) return ParseError.UnexpectedToken;
+            const line = p.cur().line;
             const key = p.advance().text;
             const is_abstract_key = std.mem.eql(u8, key, "abstract");
             if (p.check(.lbrack)) {
-                _ = try skipBalanced(p);
-                warnVector(feature_name, key);
+                const vector = try skipBalanced(p);
+                try noteAttribute(p, b, feature_name, .{ .value = .{ .key = key, .value = vector } });
+                warnVector(feature_name, key, line);
             } else if (isValueStart(p.cur().kind)) {
                 const value = try parseValue(p);
-                if (value[0] == '{') warnNested(feature_name, key);
+                try noteAttribute(p, b, feature_name, .{ .value = .{ .key = key, .value = value } });
+                if (value[0] == '{') warnNested(feature_name, key, line);
                 try b.addAttribute(feature_name, key, value);
                 if (is_abstract_key and std.mem.eql(u8, value, "true")) b.markAbstract(feature_name);
-            } else if (is_abstract_key) {
-                b.markAbstract(feature_name);
+            } else {
+                try noteAttribute(p, b, feature_name, .{ .value = .{ .key = key, .value = null } });
+                if (is_abstract_key) b.markAbstract(feature_name);
             }
         },
     }
@@ -355,25 +368,33 @@ pub const ConstraintInfo = struct {
     saw_bool_op: bool,
 };
 
+pub const Import = struct { name: []const u8, alias: ?[]const u8 };
+
 pub const ParseResult = struct {
     builder: Builder,
     constraints: []ConstraintInfo,
+    /// The header sections as written.
+    namespace: ?[]const u8 = null,
+    includes: []const []const u8 = &.{},
+    imports: []const Import = &.{},
 };
 
 /// includes: INCLUDE_KEY NEWLINE INDENT include_line* DEDENT
 /// include_line: language_level NEWLINE
-/// Language-level semantics don't matter for CNF, only correct skipping.
-fn parseIncludes(p: *P) ParseError!void {
+/// Language-level semantics don't matter for CNF, the lines are only kept.
+fn parseIncludes(p: *P, out: *std.ArrayList([]const u8)) ParseError!void {
     try p.expect(.include_key);
     try p.expect(.newline);
     try p.expect(.indent);
     while (!p.check(.dedent)) {
         // language_level: major_level (DOT (minor_level | MUL))?
-        _ = p.advance(); // major_level keyword
+        const first = p.advance(); // major_level keyword
+        var last = first;
         if (p.check(.dot)) {
             _ = p.advance();
-            _ = p.advance(); // minor_level keyword or '*'
+            last = p.advance(); // minor_level keyword or '*'
         }
+        try out.append(p.alloc, spanText(first, last));
         try p.expect(.newline);
     }
     try p.expect(.dedent);
@@ -381,16 +402,18 @@ fn parseIncludes(p: *P) ParseError!void {
 
 /// imports: IMPORTS_KEY NEWLINE INDENT import_line* DEDENT
 /// import_line: reference (AS_KEY reference)? NEWLINE
-fn parseImports(p: *P) ParseError!void {
+fn parseImports(p: *P, out: *std.ArrayList(Import)) ParseError!void {
     try p.expect(.imports_key);
     try p.expect(.newline);
     try p.expect(.indent);
     while (!p.check(.dedent)) {
-        _ = try parseReferenceName(p);
+        const name = try parseReferenceName(p);
+        var alias: ?[]const u8 = null;
         if (p.check(.as_key)) {
             _ = p.advance();
-            _ = try parseReferenceName(p);
+            alias = try parseReferenceName(p);
         }
+        try out.append(p.alloc, .{ .name = name, .alias = alias });
         try p.expect(.newline);
     }
     try p.expect(.dedent);
@@ -399,17 +422,18 @@ fn parseImports(p: *P) ParseError!void {
 /// Whether the warnings about the model itself are printed. The Python
 /// wrapper switches them off after the first parse of a source.
 pub threadlocal var parse_warnings: bool = true;
+/// Set by a caller that keeps the whole model, so nothing gets dropped.
+pub threadlocal var keeps_whole_model: bool = false;
 
-/// Prints a warning about the model on stderr, except on wasm (no stderr), in
-/// tests, and while `parse_warnings` is off.
-fn parseWarning(comptime fmt: []const u8, args: anytype) void {
-    if (comptime builtin.target.cpu.arch.isWasm()) return;
-    if (builtin.is_test or !parse_warnings) return;
-    std.debug.print("Warning: " ++ fmt ++ "\n", args);
+/// Warns about the model, unless `parse_warnings` is off.
+fn parseWarning(code: diag.Code, at: diag.At, comptime fmt: []const u8, args: anytype) void {
+    if (!parse_warnings) return;
+    if (keeps_whole_model and code != .unsatisfiable_group) return;
+    diag.warn(code, at, "Warning: ", fmt, args);
 }
 
 fn warnGroupBound(parent: []const u8, min: u32, members: usize) void {
-    parseWarning("the group below '{s}' requires {d} of its {d} member(s): '{s}' can never be selected", .{ parent, min, members, parent });
+    parseWarning(.unsatisfiable_group, .{ .feature = parent }, "the group below '{s}' requires {d} of its {d} member(s): '{s}' can never be selected", .{ parent, min, members, parent });
 }
 
 fn checkConstraint(b: *const Builder, imports: bool, line: u32, text: []const u8, full: *const constraint.Node) ParseError!void {
@@ -430,12 +454,12 @@ fn checkConstraint(b: *const Builder, imports: bool, line: u32, text: []const u8
     };
 }
 
-fn warnVector(feature: []const u8, key: []const u8) void {
-    parseWarning("vector attributes are not supported: '{s}' of feature '{s}' is dropped; a constraint naming it is an error", .{ key, feature });
+fn warnVector(feature: []const u8, key: []const u8, line: u32) void {
+    parseWarning(.unsupported_construct, .{ .feature = feature, .line = line }, "vector attributes are not supported: '{s}' of feature '{s}' is dropped; a constraint naming it is an error", .{ key, feature });
 }
 
-fn warnNested(feature: []const u8, key: []const u8) void {
-    parseWarning("nested attributes are not supported: '{s}' of feature '{s}' is kept as written (uvl2uvl), but is left out of SMT-LIB and CNF and a constraint naming it ('{s}.{s}.<name>') is an error", .{ key, feature, feature, key });
+fn warnNested(feature: []const u8, key: []const u8, line: u32) void {
+    parseWarning(.unsupported_construct, .{ .feature = feature, .line = line }, "nested attributes are not supported: '{s}' of feature '{s}' is kept as written (" ++ diag.names.rewriter ++ "), but is left out of SMT-LIB and CNF and a constraint naming it ('{s}.{s}.<name>') is an error", .{ key, feature, feature, key });
 }
 
 /// The first problem `parseModel` found in the model, in words, or empty. It
@@ -445,16 +469,15 @@ const setDiagnostic = lexer.setDiagnostic;
 
 fn reportConstraint(line: u32, text: []const u8, problem: []const u8) void {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    diag.locate(.{ .line = line });
     setDiagnostic("line {d}: constraint '{s}' {s}", .{ line, trimmed, problem });
-    if (comptime builtin.target.cpu.arch.isWasm()) return;
-    if (builtin.is_test) return;
-    std.debug.print("Error: line {d}: constraint '{s}' {s}\n", .{ line, trimmed, problem });
+    diag.print("Error: line {d}: constraint '{s}' {s}\n", .{ line, trimmed, problem });
 }
 
 /// Every reference must name a feature or a declared scalar attribute.
 fn checkReference(b: *const Builder, name: []const u8) error{UnknownReference}!void {
     if (b.features.contains(name)) return;
-    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return error.UnknownReference;
+    const dot = constraint.lastDot(name) orelse return error.UnknownReference;
     const info = b.hierarchy.get(name[0..dot]) orelse return error.UnknownReference;
     for (info.attributes.items) |a| {
         if (!std.mem.eql(u8, a.key, name[dot + 1 ..])) continue;
@@ -485,7 +508,7 @@ fn checkArithReferences(b: *const Builder, n: *const constraint.ArithNode) error
 /// on its own, is no constraint.
 fn isBareValue(b: *const Builder, name: []const u8) bool {
     if (b.features.contains(name)) return false;
-    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
+    const dot = constraint.lastDot(name) orelse return false;
     const info = b.hierarchy.get(name[0..dot]) orelse return false;
     for (info.attributes.items) |a| {
         if (!std.mem.eql(u8, a.key, name[dot + 1 ..])) continue;
@@ -539,7 +562,7 @@ fn allFeatures(b: *const Builder, n: *const constraint.Node) bool {
 /// Printed here so that no tool can read a model without saying so. Silent
 /// on wasm, where stderr is not available: the Python and JS wrappers warn.
 fn warnImports() void {
-    parseWarning("imports and namespaces are not supported: imported models are not loaded, so their features have no subtree and their constraints are missing", .{});
+    parseWarning(.unsupported_construct, .{}, "imports and namespaces are not supported: imported models are not loaded, so their features have no subtree and their constraints are missing", .{});
 }
 
 /// The name as it is written out: without quotes.
@@ -595,10 +618,9 @@ fn checkNames(alloc: Allocator, b: *const Builder) !void {
 }
 
 fn reportName(name: []const u8, problem: []const u8) error{DuplicateFeature} {
+    diag.locate(.{ .feature = name });
     setDiagnostic("feature name '{s}' {s}", .{ name, problem });
-    if (!comptime builtin.target.cpu.arch.isWasm()) {
-        if (!builtin.is_test) std.debug.print("Error: feature name '{s}' {s}\n", .{ name, problem });
-    }
+    diag.print("Error: feature name '{s}' {s}\n", .{ name, problem });
     return error.DuplicateFeature;
 }
 
@@ -614,21 +636,24 @@ pub fn parseModel(alloc: Allocator, tokens: []const Token) ParseError!ParseResul
     var p = P{ .alloc = alloc, .tokens = tokens };
     errdefer lexer.error_line = errorLine(&p);
     var b = Builder.init(alloc);
+    var namespace: ?[]const u8 = null;
+    var includes: std.ArrayList([]const u8) = .empty;
+    var import_list: std.ArrayList(Import) = .empty;
 
     if (p.check(.namespace_key)) {
         _ = p.advance();
-        _ = try parseReferenceName(&p);
+        namespace = try parseReferenceName(&p);
         p.skipNewlineIfPresent();
     }
     if (p.check(.include_key)) {
-        try parseIncludes(&p);
+        try parseIncludes(&p, &includes);
         p.skipNewlineIfPresent();
     }
     var imports = false;
     if (p.check(.imports_key)) {
         imports = true;
         warnImports();
-        try parseImports(&p);
+        try parseImports(&p, &import_list);
         p.skipNewlineIfPresent();
     }
     if (p.check(.features_key)) {
@@ -698,7 +723,13 @@ pub fn parseModel(alloc: Allocator, tokens: []const Token) ParseError!ParseResul
     for (constraints.items) |c| try checkConstraint(&b, imports, c.text_line, c.text, c.full);
     for (b.feature_local_constraints.items) |c| try checkConstraint(&b, imports, c.text_line, c.text, c.full);
 
-    return .{ .builder = b, .constraints = try constraints.toOwnedSlice(alloc) };
+    return .{
+        .builder = b,
+        .constraints = try constraints.toOwnedSlice(alloc),
+        .namespace = namespace,
+        .includes = includes.items,
+        .imports = import_list.items,
+    };
 }
 
 const lexer = @import("lexer");
@@ -871,4 +902,26 @@ test "parseModel: names that would clash as written out or once cloned" {
     // No instance has this name.
     const tokens = try lexer.tokenize(a, "features\n\tR\n\t\toptional\n\t\t\tF cardinality [1..2]\n\t\t\t\"F@3\"\n");
     _ = try parseModel(a, tokens);
+}
+
+test "a type keyword where only a name can stand is a name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const source =
+        "features\n    Boolean\n        optional\n            Integer\n            Real {String 1, abstract}\n" ++
+        "            String cardinality [1..1]\n            Integer Real\n" ++
+        "constraints\n    Integer => String\n    sum(Boolean) > 0\n";
+    const quoted = try lexer.quoteKeywordNames(alloc, source);
+    try std.testing.expectEqualStrings(
+        "features\n    \"Boolean\"\n        optional\n            \"Integer\"\n            \"Real\" {\"String\" 1, abstract}\n" ++
+            "            \"String\" cardinality [1..1]\n            Integer \"Real\"\n" ++
+            "constraints\n    \"Integer\" => \"String\"\n    sum(\"Boolean\") > 0\n",
+        quoted,
+    );
+    // Quoting changes nothing the second time.
+    try std.testing.expectEqualStrings(quoted, try lexer.quoteKeywordNames(alloc, quoted));
+    // Other keywords are not touched.
+    const other = "features\n    R\n        optional\n            mandatory\nconstraints\n    or => sum\n";
+    try std.testing.expectEqualStrings(other, try lexer.quoteKeywordNames(alloc, other));
 }

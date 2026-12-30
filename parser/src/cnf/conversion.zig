@@ -6,6 +6,7 @@
 //! Feature cardinality is rewritten before this, see parse/expand.zig.
 
 const std = @import("std");
+const diag = @import("diag");
 const Allocator = std.mem.Allocator;
 const builder_mod = @import("builder");
 const constraint = @import("constraint");
@@ -106,7 +107,7 @@ fn isTypedFeature(b: *const Builder, name: []const u8) bool {
 /// The declared value of the attribute reference `name`.
 fn constantOf(b: *const Builder, name: []const u8) LowerError!Value {
     if (b.features.contains(name)) return if (isTypedFeature(b, name)) error.UsesTypedValue else error.NotEvaluable;
-    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return error.NotEvaluable;
+    const dot = constraint.lastDot(name) orelse return error.NotEvaluable;
     const info = b.hierarchy.get(name[0..dot]) orelse return error.NotEvaluable;
     for (info.attributes.items) |a| {
         if (!std.mem.eql(u8, a.key, name[dot + 1 ..])) continue;
@@ -276,7 +277,7 @@ const Bdd = struct {
             try key.appendSlice(x.alloc, std.mem.asBytes(&t.count));
         }
         if (x.states.get(key.items)) |node| return node;
-        if (x.states.count() >= builder_mod.limits.states()) return refuse(error.EnumerationTooLarge, "a sum/avg comparison needs more than {d} partial selections (raise the limit with --max-clauses)", .{builder_mod.limits.states()});
+        if (x.states.count() >= builder_mod.limits.states()) return refuse(error.EnumerationTooLarge, "a sum/avg comparison needs more than {d} partial selections (raise the limit with " ++ diag.names.max_clauses ++ ")", .{builder_mod.limits.states()});
 
         const taken = try x.alloc.dupe(Total, totals);
         for (x.c.weights.items[i], taken) |weight, *t| {
@@ -348,7 +349,7 @@ const Bdd = struct {
                     x.literals += longer.len;
                     try out.append(x.alloc, longer);
                 }
-                if (out.items.len > builder_mod.limits.max_clauses or x.literals > builder_mod.limits.literals()) return refuse(error.EnumerationTooLarge, "a sum/avg comparison needs more than {d} clauses (raise it with --max-clauses)", .{builder_mod.limits.max_clauses});
+                if (out.items.len > builder_mod.limits.max_clauses or x.literals > builder_mod.limits.literals()) return refuse(error.EnumerationTooLarge, "a sum/avg comparison needs more than {d} clauses (raise it with " ++ diag.names.max_clauses ++ ")", .{builder_mod.limits.max_clauses});
             }
         }
         try x.cubes.put(node, out.items);
@@ -538,7 +539,7 @@ pub fn emitCardinalityGroupClauses(
     const max_or_k = cg.range.max orelse k;
     const at_most: usize = if (max_or_k < k) combinations(k, max_or_k + 1) else 0;
     if (at_least + at_most > builder_mod.limits.max_clauses) {
-        return refuse(error.EnumerationTooLarge, "the group cardinality below '{s}' needs more than {d} clauses (raise it with --max-clauses)", .{ cg.parent, builder_mod.limits.max_clauses });
+        return refuse(error.EnumerationTooLarge, "the group cardinality below '{s}' needs more than {d} clauses (raise it with " ++ diag.names.max_clauses ++ ")", .{ cg.parent, builder_mod.limits.max_clauses });
     }
 
     if (cg.range.min > k) {

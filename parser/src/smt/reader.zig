@@ -22,6 +22,8 @@
 //! for the small slice of content this can't represent.
 
 const std = @import("std");
+const diag = @import("diag");
+const lexer = @import("lexer");
 const builder_mod = @import("builder");
 const Allocator = std.mem.Allocator;
 const recovery = @import("recovery");
@@ -124,15 +126,6 @@ fn stripPipe(s: []const u8) []const u8 {
     return s;
 }
 
-fn needsUvlQuoting(name: []const u8) bool {
-    if (name.len == 0) return true;
-    if (std.ascii.isDigit(name[0])) return true;
-    for (name) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return true;
-    }
-    return false;
-}
-
 /// Converts an SMT-LIB identifier (possibly `|...|`-quoted) back into a
 /// UVL-safe feature/attribute name (possibly `"..."`-quoted). Not
 /// guaranteed byte-identical to whatever the original UVL source used
@@ -140,16 +133,36 @@ fn needsUvlQuoting(name: []const u8) bool {
 /// semantic name is preserved, not necessarily the original quote style.
 fn toUvlName(alloc: Allocator, smt_ident: []const u8) ![]const u8 {
     const raw = stripPipe(smt_ident);
-    if (!needsUvlQuoting(raw)) return raw;
+    // The writer keeps the quotes of a name that contains a dot.
+    if (raw.len >= 2 and raw[0] == '"' and raw[raw.len - 1] == '"') return raw;
+    if (lexer.isPlainName(raw)) return raw;
     return std.fmt.allocPrint(alloc, "\"{s}\"", .{raw});
 }
 
-/// Strips the `_val` suffix smt/writer.zig appends to a typed feature's
-/// companion const, restoring the bare feature reference.
+/// `toUvlName` for a reference: a feature, or `feature.attribute` with the
+/// quoting of each side.
+fn toUvlRef(alloc: Allocator, name: []const u8) UvlError![]const u8 {
+    const dot = constraint.lastDot(name) orelse return try toUvlName(alloc, name);
+    return std.fmt.allocPrint(alloc, "{s}.{s}", .{ try toUvlName(alloc, name[0..dot]), try toUvlName(alloc, name[dot + 1 ..]) });
+}
+
+/// The name without the `_val` suffix smt/writer.zig appends to a typed
+/// feature's companion const.
 fn stripValSuffix(name: []const u8) []const u8 {
     const suffix = "_val";
     if (std.mem.endsWith(u8, name, suffix)) return name[0 .. name.len - suffix.len];
     return name;
+}
+
+/// An SMT-LIB string literal as a UVL string, or null if UVL cannot hold it
+/// between `quotes`. SMT-LIB writes a `"` inside as `""`.
+fn toUvlString(alloc: Allocator, literal: []const u8, quotes: []const u8) !?[]const u8 {
+    const text = try std.mem.replaceOwned(u8, alloc, literal[1 .. literal.len - 1], "\"\"", "\"");
+    if (std.mem.indexOfAny(u8, text, "\r\n") != null) return null;
+    for (quotes) |q| {
+        if (std.mem.indexOfScalar(u8, text, q) == null) return try std.fmt.allocPrint(alloc, "{c}{s}{c}", .{ q, text, q });
+    }
+    return null;
 }
 
 fn isPureBoolean(e: SExpr, bool_names: *const std.StringHashMap(void)) bool {
@@ -252,31 +265,37 @@ fn infixOpText(head: []const u8) ?[]const u8 {
     return null;
 }
 
-fn sexprToUvl(alloc: Allocator, e: SExpr) UvlError![]const u8 {
+/// `companions`: the declared `_val` consts of typed features. Any other name
+/// that ends in `_val` is kept as it is.
+fn sexprToUvl(alloc: Allocator, e: SExpr, companions: *const std.StringHashMap(void)) UvlError![]const u8 {
     switch (e) {
         .atom => |a| {
-            if (a.len >= 2 and (a[0] == '"' or a[0] == '|')) return try toUvlName(alloc, a);
-            return stripValSuffix(a);
+            // A string literal; in a constraint, UVL reads `"..."` as a name.
+            if (a.len >= 2 and a[0] == '"') return try toUvlString(alloc, a, "'") orelse UvlError.Unsupported;
+            const name = stripPipe(a);
+            const ref = if (companions.contains(name)) stripValSuffix(name) else name;
+            if (a.len >= 2 and a[0] == '|') return try toUvlRef(alloc, ref);
+            return ref;
         },
         .list => |items| {
             if (items.len == 0 or items[0] != .atom) return UvlError.Unsupported;
             const head = items[0].atom;
             if (std.mem.eql(u8, head, "not") and items.len == 2) {
-                const inner = try sexprToUvl(alloc, items[1]);
+                const inner = try sexprToUvl(alloc, items[1], companions);
                 return std.fmt.allocPrint(alloc, "!{s}", .{inner});
             }
             if (std.mem.eql(u8, head, "-") and items.len == 2) {
-                const inner = try sexprToUvl(alloc, items[1]);
+                const inner = try sexprToUvl(alloc, items[1], companions);
                 return std.fmt.allocPrint(alloc, "-{s}", .{inner});
             }
             const op = infixOpText(head) orelse return UvlError.Unsupported;
             if (items.len < 3) return UvlError.Unsupported;
             var out = std.ArrayList(u8).empty;
             try out.append(alloc, '(');
-            try out.appendSlice(alloc, try sexprToUvl(alloc, items[1]));
+            try out.appendSlice(alloc, try sexprToUvl(alloc, items[1], companions));
             for (items[2..]) |it| {
                 try out.appendSlice(alloc, op);
-                try out.appendSlice(alloc, try sexprToUvl(alloc, it));
+                try out.appendSlice(alloc, try sexprToUvl(alloc, it, companions));
             }
             try out.append(alloc, ')');
             return out.toOwnedSlice(alloc);
@@ -301,13 +320,14 @@ fn isHead(e: SExpr, head: []const u8, len: usize) bool {
 fn attributeValue(alloc: Allocator, body: SExpr, features: *const std.StringHashMap(i32)) !?recovery.Declaration {
     if (!isHead(body, "=", 3) or body.list[1] != .atom) return null;
     const name = stripPipe(body.list[1].atom);
-    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+    const dot = constraint.lastDot(name) orelse return null;
     const feature = try toUvlName(alloc, name[0..dot]);
     if (!features.contains(feature)) return null;
     const rhs = body.list[2];
     const value = switch (rhs) {
         .atom => |a| blk: {
-            if (a.len >= 2 and a[0] == '"') break :blk try std.fmt.allocPrint(alloc, "'{s}'", .{a[1 .. a.len - 1]});
+            // An attribute value may be in either kind of quote.
+            if (a.len >= 2 and a[0] == '"') break :blk try toUvlString(alloc, a, "'\"") orelse return null;
             const literal = std.mem.eql(u8, a, "true") or std.mem.eql(u8, a, "false") or
                 (a.len > 0 and std.ascii.isDigit(a[0]));
             if (!literal) return null;
@@ -462,7 +482,7 @@ fn groupsFromSums(alloc: Allocator, sums: []const SumBound, clauses: *std.ArrayL
             }
         }
         const p = parent orelse {
-            std.debug.print("Warning: any2uvl: dropping a group cardinality without a common parent\n", .{});
+            diag.warn(.dropped_cardinality, .{}, "Warning: any2uvl: ", "dropping a group cardinality without a common parent", .{});
             continue;
         };
         try out.append(alloc, .{ .parent = p, .members = g.members, .range = .{ .min = min orelse 0, .max = max orelse n } });
@@ -494,7 +514,7 @@ pub fn parseSmt(alloc: Allocator, text: []const u8) !ParsedSmt {
         if (!std.mem.eql(u8, form.list[2].atom, "Bool")) continue;
         const raw_name = form.list[1].atom;
         // A dotted Bool const is a boolean attribute, not a feature.
-        if (std.mem.indexOfScalar(u8, raw_name, '.') != null) continue;
+        if (constraint.lastDot(stripPipe(raw_name)) != null) continue;
         const uvl_name = try toUvlName(alloc, raw_name);
         try id_to_name.put(next_id, uvl_name);
         try name_to_id.put(uvl_name, next_id);
@@ -512,14 +532,17 @@ pub fn parseSmt(alloc: Allocator, text: []const u8) !ParsedSmt {
     var sums = std.ArrayList(SumBound).empty;
 
     // Typed features declare their value as `name_val`.
+    var companions = std.StringHashMap(void).init(alloc);
     for (top) |form| {
         const d = declaredConst(form) orelse continue;
         if (!std.mem.endsWith(u8, stripPipe(d.name), "_val")) continue;
+        if (std.mem.eql(u8, d.sort, "Bool")) continue; // a feature of that name
         const owner = stripValSuffix(stripPipe(d.name));
         const uvl_owner = try toUvlName(alloc, owner);
         if (!name_to_id.contains(uvl_owner)) continue;
         const t: []const u8 = if (std.mem.eql(u8, d.sort, "Int")) "Integer" else d.sort;
         try declarations.append(alloc, .{ .feature = uvl_owner, .feature_type = t });
+        try companions.put(stripPipe(d.name), {});
     }
 
     for (top) |form| {
@@ -538,16 +561,16 @@ pub fn parseSmt(alloc: Allocator, text: []const u8) !ParsedSmt {
             const node = try sexprToNode(alloc, body);
             const node_clauses = constraint.generateClauses(alloc, &name_to_id, node) catch |err| switch (err) {
                 error.UnknownFeature => {
-                    std.debug.print("Warning: any2uvl: skipping an assert referencing an unrecognized feature\n", .{});
+                    diag.warn(.dropped_constraint, .{}, "Warning: any2uvl: ", "skipping an assert referencing an unrecognized feature", .{});
                     continue;
                 },
                 else => return err,
             };
             for (node_clauses) |c| try clauses.append(alloc, c);
         } else {
-            const text_out = sexprToUvl(alloc, body) catch |err| switch (err) {
+            const text_out = sexprToUvl(alloc, body, &companions) catch |err| switch (err) {
                 error.Unsupported => {
-                    std.debug.print("Warning: any2uvl: dropping an SMT-LIB assert with no UVL constraint-syntax equivalent\n", .{});
+                    diag.warn(.dropped_constraint, .{}, "Warning: any2uvl: ", "dropping an SMT-LIB assert with no UVL constraint-syntax equivalent", .{});
                     continue;
                 },
                 else => return err,

@@ -7,6 +7,7 @@ import os
 
 from uvllang.feature_extraction import BaseFeatureExtractor, BaseFeatureModelBuilder
 from uvllang.lark.uvl_lark_lexer import UVLIndentationLexer
+from uvllang._zig import quote_keyword_names
 
 _lark_mod = None
 
@@ -209,7 +210,7 @@ def parse(source):
     """
     load()
     lexer = UVLIndentationLexer()
-    processed_content = lexer.process(source)
+    processed_content = lexer.process(quote_keyword_names(source))
 
     parser = _load_lark_parser()
     tree = parser.parse(processed_content)

@@ -84,27 +84,31 @@ fn writeNumeral(w: *std.Io.Writer, text: []const u8) !void {
     }
 }
 
-/// Converts a UVL string-literal token's raw text (single- or
-/// double-quoted, quotes included) into an SMT-LIB string literal
-/// (always double-quoted). Does not attempt to handle embedded quote
-/// escaping beyond what the source already contained.
+/// Converts a UVL string's raw text (single- or double-quoted, quotes
+/// included) into an SMT-LIB string literal, where `""` stands for `"`.
 fn writeStringLiteral(w: *std.Io.Writer, text: []const u8) !void {
-    if (text.len < 2) {
-        try w.print("\"{s}\"", .{text});
-        return;
-    }
     try w.writeByte('"');
-    try w.writeAll(text[1 .. text.len - 1]);
+    for (if (text.len < 2) text else text[1 .. text.len - 1]) |c| {
+        if (c == '"') try w.writeByte('"');
+        try w.writeByte(c);
+    }
     try w.writeByte('"');
 }
 
 /// Drops the `"` quoting of UVL names, also inside a dotted
-/// `"My Feature".attr`. A quoted name cannot itself contain `"` or `.`.
+/// `"My Feature".attr`. A name that contains a `.` keeps its quotes, or
+/// `"A.B"` could not be told from the attribute `B` of `A`.
 fn cleanName(alloc: Allocator, name: []const u8) ![]const u8 {
     if (std.mem.indexOfScalar(u8, name, '"') == null) return name;
     var out = std.ArrayList(u8).empty;
-    for (name) |c| {
-        if (c != '"') try out.append(alloc, c);
+    // Every other piece of the split was inside quotes.
+    var pieces = std.mem.splitScalar(u8, name, '"');
+    var quoted = false;
+    while (pieces.next()) |piece| : (quoted = !quoted) {
+        const keep = quoted and std.mem.indexOfScalar(u8, piece, '.') != null;
+        if (keep) try out.append(alloc, '"');
+        try out.appendSlice(alloc, piece);
+        if (keep) try out.append(alloc, '"');
     }
     return out.items;
 }
@@ -157,7 +161,7 @@ fn writeCount(alloc: Allocator, w: *std.Io.Writer, features: []const []const u8)
 }
 
 fn writeRef(alloc: Allocator, w: *std.Io.Writer, b: *const Builder, name: []const u8) !void {
-    if (std.mem.indexOfScalar(u8, name, '.') == null) {
+    if (constraint.lastDot(name) == null) {
         if (b.hierarchy.get(name)) |info| {
             if (valueSort(info.feature_type) != null) {
                 const val_name = try std.fmt.allocPrint(alloc, "{s}_val", .{try cleanName(alloc, name)});
@@ -274,7 +278,7 @@ fn writeNode(alloc: Allocator, w: *std.Io.Writer, b: *const Builder, n: *const c
         .lit => |name| {
             // Only a Boolean attribute can stand on its own.
             if (!b.features.contains(name)) {
-                if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| {
+                if (constraint.lastDot(name)) |dot| {
                     if (getAttribute(b, name[0..dot], name[dot + 1 ..])) |value| {
                         if (!isBoolLiteral(value)) return error.UnsupportedConstraint;
                     }
@@ -307,7 +311,7 @@ fn writeNode(alloc: Allocator, w: *std.Io.Writer, b: *const Builder, n: *const c
 /// anything else would be an undeclared or unconstrained symbol.
 fn checkReference(b: *const Builder, name: []const u8) !void {
     if (b.features.contains(name)) return;
-    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return error.UnknownReference;
+    const dot = constraint.lastDot(name) orelse return error.UnknownReference;
     const value = getAttribute(b, name[0..dot], name[dot + 1 ..]) orelse return error.UnknownReference;
     if (!isScalarValue(value)) return error.UnknownReference;
 }

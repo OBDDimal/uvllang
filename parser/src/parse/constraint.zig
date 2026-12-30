@@ -53,6 +53,25 @@ pub const ArithNode = union(enum) {
     aggregate: Aggregate,
 };
 
+/// The last `.` outside quotes, which separates a feature from its attribute
+/// (or an import from its feature). Dots inside a quoted name are part of it:
+/// names keep their quotes, so `"A.B"` is one name and `A.B` is not.
+pub fn lastDot(name: []const u8) ?usize {
+    var quoted = false;
+    var dot: ?usize = null;
+    for (name, 0..) |c, i| {
+        if (c == '"') quoted = !quoted;
+        if (c == '.' and !quoted) dot = i;
+    }
+    return dot;
+}
+
+test "dots inside quotes do not split a name" {
+    try std.testing.expectEqual(null, lastDot("\"A.B\""));
+    try std.testing.expectEqual(5, lastDot("\"A.B\".c").?);
+    try std.testing.expectEqual(1, lastDot("a.\"b.c\"").?);
+}
+
 fn makeLit(alloc: Allocator, name: []const u8) !*Node {
     const n = try alloc.create(Node);
     n.* = .{ .lit = name };
@@ -288,7 +307,7 @@ fn parseAtom(c: *ParseCtx) ParseError!*Node {
     }
 
     if (asBareRef(left)) |name| {
-        if (std.mem.indexOfScalar(u8, name, '.') != null) c.saw_dot = true;
+        if (lastDot(name) != null) c.saw_dot = true;
         return makeLit(c.alloc, name);
     }
 

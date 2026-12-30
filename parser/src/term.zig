@@ -13,7 +13,7 @@
 const std = @import("std");
 
 /// The release version. A test checks it against pyproject.toml.
-pub const version = "0.5.0";
+pub const version = "0.5.1";
 
 pub fn printVersion(name: []const u8) void {
     std.debug.print("{s} {s}\n", .{ name, version });

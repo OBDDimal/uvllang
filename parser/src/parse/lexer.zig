@@ -60,6 +60,19 @@ fn isAlphaAscii(c: u8) bool {
 // section-sign the grammar allows). Any non-ASCII byte is accepted as a
 // continuation byte too, a safe superset for real UVL model files (their
 // identifiers are ASCII).
+/// Whether `name` can be written without quotes in generated UVL: an ASCII
+/// identifier that is not a keyword.
+pub fn isPlainName(name: []const u8) bool {
+    if (name.len == 0 or !std.ascii.isAlphabetic(name[0])) return false;
+    for (name) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    for (tok.literal_table) |entry| {
+        if (entry.alpha and std.mem.eql(u8, name, entry.text)) return false;
+    }
+    return true;
+}
+
 fn isIdContinue(c: u8) bool {
     return isAlphaAscii(c) or isDigit(c) or switch (c) {
         '_', '#', '%', '?', '\\', '\'', ';' => true,
@@ -154,29 +167,8 @@ pub const Lexer = struct {
             try l.emit(.string_lit, l.src[start..l.pos]);
             return;
         }
-        // Double-quoted: could be ID_NOT_STRICT (no dot allowed inside) or
-        // STRING (dots allowed). Try the stricter ID_NOT_STRICT reading
-        // first; fall back to STRING if a dot appears before the closing
-        // quote.
-        var p = l.pos + 1;
-        var has_dot = false;
-        var terminated = false;
-        while (p < l.src.len) {
-            const c = l.src[p];
-            if (c == '"') {
-                terminated = true;
-                break;
-            }
-            if (c == '\r' or c == '\n') break;
-            if (c == '.') has_dot = true;
-            p += 1;
-        }
-        if (terminated and !has_dot and p > l.pos + 1) {
-            l.pos = p + 1;
-            try l.emit(.id_not_strict, l.src[start..l.pos]);
-            return;
-        }
-        // STRING: any char except unescaped quote/CR/LF.
+        // Double-quoted is a name (ID_NOT_STRICT), dots included; only the
+        // empty `""` is a STRING.
         l.pos += 1;
         while (true) {
             const c = l.peek() orelse return LexError.UnterminatedString;
@@ -184,7 +176,7 @@ pub const Lexer = struct {
             l.pos += 1;
             if (c == '"') break;
         }
-        try l.emit(.string_lit, l.src[start..l.pos]);
+        try l.emit(if (l.pos - start > 2) .id_not_strict else .string_lit, l.src[start..l.pos]);
     }
 
     fn scanIdentifier(l: *Lexer) !void {
@@ -335,7 +327,132 @@ pub const Lexer = struct {
     }
 };
 
+fn isType(k: Kind) bool {
+    return switch (k) {
+        .string_key, .boolean_key, .integer_key, .real_key => true,
+        else => false,
+    };
+}
+
+fn isNameLike(t: Token) bool {
+    return t.kind == .id_strict or t.kind == .id_not_strict or isType(t.kind);
+}
+
+/// The indices of the type keywords that stand where only a name can, so that
+/// they are names: `Integer` with no name after it, `A => String`. Every other
+/// keyword has to be quoted to be a name. Features are on the odd indentation
+/// levels of the `features` section, groups on the even ones.
+fn keywordNames(alloc: Allocator, tokens: []const Token) error{OutOfMemory}![]const usize {
+    const Section = enum { none, include, imports, features, constraints };
+    var spots: std.ArrayList(usize) = .empty;
+    var brackets: std.ArrayList(Kind) = .empty;
+    var section: Section = .none;
+    var depth: usize = 0;
+    // The bracket depth of the `constraint`/`constraints` attribute being read.
+    var attribute_constraint: ?usize = null;
+    // A feature line whose name has not been read yet.
+    var want_feature = false;
+
+    for (tokens, 0..) |t, i| {
+        const first = i == 0 or switch (tokens[i - 1].kind) {
+            .newline, .indent, .dedent => true,
+            else => false,
+        };
+        const next = if (i + 1 < tokens.len) tokens[i + 1] else t;
+        switch (t.kind) {
+            .indent => depth += 1,
+            .dedent => depth -|= 1,
+            .newline, .eof => {},
+            else => {
+                if (first and brackets.items.len == 0 and depth == 0) {
+                    // A section header. No name can stand at the margin.
+                    section = switch (t.kind) {
+                        .include_key => .include,
+                        .imports_key => .imports,
+                        .features_key => .features,
+                        .constraints_key => .constraints,
+                        else => .none,
+                    };
+                    continue;
+                }
+                if (first and brackets.items.len == 0) want_feature = section == .features and depth % 2 == 1;
+
+                if (attribute_constraint) |at| {
+                    if (brackets.items.len == at and (t.kind == .comma or t.kind == .rbrace)) attribute_constraint = null;
+                }
+                switch (t.kind) {
+                    .lbrace, .lbrack, .lparen => {
+                        try brackets.append(alloc, t.kind);
+                        continue;
+                    },
+                    .rbrace, .rbrack, .rparen => {
+                        _ = brackets.pop();
+                        continue;
+                    },
+                    else => {},
+                }
+
+                const word = isType(t.kind);
+                const in_attributes = brackets.items.len > 0 and brackets.items[0] == .lbrace;
+                if (attribute_constraint != null or section == .constraints) {
+                    if (word) try spots.append(alloc, i);
+                } else if (in_attributes) {
+                    const before = tokens[i - 1].kind;
+                    const is_key = brackets.items[brackets.items.len - 1] == .lbrace and (before == .lbrace or before == .comma);
+                    if (is_key and (t.kind == .constraint_key or t.kind == .constraints_key)) {
+                        attribute_constraint = brackets.items.len;
+                    } else if (is_key and word) {
+                        try spots.append(alloc, i);
+                    }
+                } else if (section == .features) {
+                    if (!want_feature) continue;
+                    // `Integer x` is a type and a name. `Integer` alone, or
+                    // followed by attributes or a cardinality, is a name.
+                    if (word and isNameLike(next)) continue;
+                    if (word) try spots.append(alloc, i);
+                    want_feature = next.kind == .dot or t.kind == .dot;
+                } else if (section == .imports or section == .none) {
+                    if (word) try spots.append(alloc, i);
+                }
+            },
+        }
+    }
+    return spots.items;
+}
+
+/// The tokens of `src`. A type keyword standing where only a name can is read as if
+/// it were quoted, see `quoteKeywordNames`.
 pub fn tokenize(alloc: Allocator, src: []const u8) LexError![]Token {
+    const tokens = try scan(alloc, src);
+    const quoted = try quoteTokens(alloc, src, tokens) orelse return tokens;
+    return scan(alloc, quoted);
+}
+
+/// `src` with every type keyword that can only be a name put in quotes. Line
+/// numbers stay as they are.
+pub fn quoteKeywordNames(alloc: Allocator, src: []const u8) LexError![]const u8 {
+    return try quoteTokens(alloc, src, try scan(alloc, src)) orelse src;
+}
+
+fn quoteTokens(alloc: Allocator, src: []const u8, tokens: []const Token) error{OutOfMemory}!?[]const u8 {
+    const spots = try keywordNames(alloc, tokens);
+    if (spots.len == 0) return null;
+    var out = try std.ArrayList(u8).initCapacity(alloc, src.len + 2 * spots.len);
+    var done: usize = 0;
+    for (spots) |i| {
+        const word = tokens[i].text;
+        const start = @intFromPtr(word.ptr) - @intFromPtr(src.ptr);
+        out.appendSliceAssumeCapacity(src[done..start]);
+        out.appendAssumeCapacity('"');
+        out.appendSliceAssumeCapacity(word);
+        out.appendAssumeCapacity('"');
+        done = start + word.len;
+    }
+    out.appendSliceAssumeCapacity(src[done..]);
+    return out.items;
+}
+
+fn scan(alloc: Allocator, src: []const u8) LexError![]Token {
     var l = Lexer{ .src = src, .alloc = alloc };
     error_line = 0;
     diagnostic_len = 0;

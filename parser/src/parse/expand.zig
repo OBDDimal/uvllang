@@ -16,6 +16,7 @@
 //! `A@i` inside instance `i`) equal to the disjunction of the copies.
 
 const std = @import("std");
+const diag = @import("diag");
 const Allocator = std.mem.Allocator;
 const builder_mod = @import("builder");
 const constraint = @import("constraint");
@@ -37,7 +38,7 @@ pub const Error = error{
 pub fn describe(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.UnboundedFeatureCardinality => "unbounded feature cardinality ([m..*]) cannot be encoded",
-        error.TooManyFeatureInstances => "feature cardinality expands to more than the allowed number of features or constraint copies (raise it with --max-instances, which needs --risky)",
+        error.TooManyFeatureInstances => "feature cardinality expands to more than the allowed number of features or constraint copies (raise it with " ++ diag.names.max_instances ++ ")",
         error.InstanceNameCollision => "a feature name collides with a generated instance name (name@index)",
         error.ValueOfClonedFeature => "a constraint uses the value of a cloned typed feature from outside its instance",
         error.AggregateScopeInsideClone => "an aggregate is scoped to a feature inside a cloned subtree",
@@ -211,7 +212,7 @@ const Expansion = struct {
 
     fn split(x: *const Expansion, name: []const u8) ?Ref {
         if (x.src.hierarchy.contains(name)) return .{ .feature = name, .attribute = "" };
-        const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+        const dot = constraint.lastDot(name) orelse return null;
         if (!x.src.hierarchy.contains(name[0..dot])) return null;
         return .{ .feature = name[0..dot], .attribute = name[dot..] };
     }
@@ -501,7 +502,7 @@ const Guard = struct {
             if (!value or std.mem.eql(u8, t, "Boolean")) return null;
             break :blk name;
         } else blk: {
-            const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+            const dot = constraint.lastDot(name) orelse return null;
             if (!g.b.features.contains(name[0..dot])) return null;
             break :blk name[0..dot];
         };

@@ -107,9 +107,8 @@ constraint_3:_b
 </constraints>
 </feature_model>
 """,
-    # Real SPLOT models repeat display names (IDs are what's unique) and
-    # sometimes omit IDs entirely.
-    "duplicate-names-and-missing-ids": """<feature_model name="Dup">
+    # Real SPLOT models sometimes omit IDs.
+    "missing-ids": """<feature_model name="Ids">
 <feature_tree>
 :r Root (_r)
 \t:m Left (_l)
@@ -118,7 +117,7 @@ constraint_3:_b
 \t\t\t: Other (_o)
 \t:m Right (_rt)
 \t\t:g [1,*]
-\t\t\t: Same (_s2)
+\t\t\t: Third (_s2)
 \t\t\t: No ID
 </feature_tree>
 <constraints>
@@ -142,15 +141,17 @@ features
     Car {abstract}
         mandatory
             Body
-            Gearbox
-                alternative
-                    Manual
-                    Automatic
         optional
             Ports
                 or
                     USB
                     CD
+        mandatory
+            Gearbox
+                alternative
+                    Manual
+                    Automatic
+        optional
             Extras
                 mandatory
                     Roof
@@ -173,11 +174,11 @@ features
             "Radio & TV"
             "or"
             "3D"
-            Authorize_Net
+            "Authorize.Net"
 
 constraints
     "Radio & TV" => "or"
-    Authorize_Net => "3D"
+    "Authorize.Net" => "3D"
 """,
     (
         "sxfm",
@@ -187,15 +188,17 @@ features
     Car
         mandatory
             Body
-            Gearbox
-                alternative
-                    Manual
-                    Automatic
         optional
             Ports
                 or
                     USB
                     CD
+        mandatory
+            Gearbox
+                alternative
+                    Manual
+                    Automatic
+        optional
             Extras
                 [2..3]
                     Roof
@@ -222,7 +225,7 @@ features
 """,
     (
         "sxfm",
-        "duplicate-names-and-missing-ids",
+        "missing-ids",
     ): """\
 features
     Root
@@ -233,12 +236,12 @@ features
                     Other
             Right
                 or
-                    Same_1
+                    Third
                     "No ID"
 
 constraints
-    !Same | Same_1
-    !Same_1 | "No ID"
+    !Same | Third
+    !Third | "No ID"
 """,
 }
 
@@ -368,7 +371,7 @@ def test_real_data_is_present():
 ROUNDTRIP_SOURCES = (
     [(n, FEATUREIDE[n]) for n in FEATUREIDE]
     + [(n, SXFM[n]) for n in SXFM]
-    + [(_id(p), p) for p in REAL_FIDE + REAL_SXFM]
+    + [(_id(p), p) for p in REAL_FIDE]
     # A UVL model (1070 attributed features) as the starting point.
     + [("automotive01.uvl", os.path.join(ROOT, "examples", "automotive01.uvl"))]
 )
@@ -433,6 +436,26 @@ def test_mixing_a_group_with_other_children_is_rejected(
     model = UVL(from_file=str(src))
     with pytest.raises(ValueError, match="Feature 'Root' has .*group"):
         (model.to_featureide if fmt == "featureide" else model.to_sxfm)()
+
+
+def test_sxfm_duplicate_names_are_rejected(any2uvl_bin, tmp_path):
+    src = tmp_path / "dup.sxfm"
+    src.write_text(
+        '<feature_model name="Dup">\n<feature_tree>\n:r Root (_r)\n'
+        "\t:m Same (_a)\n\t:o Same (_b)\n</feature_tree>\n</feature_model>\n"
+    )
+    r = subprocess.run([any2uvl_bin, str(src)], capture_output=True, text=True)
+    assert r.returncode != 0
+    assert "duplicate feature name 'Same'" in r.stderr
+    with pytest.raises(ValueError, match="duplicate feature name 'Same'"):
+        UVL(from_file=str(src)).features
+
+
+@pytest.mark.parametrize("path", REAL_SXFM, ids=_id)
+def test_real_sxfm_files_with_repeated_names_are_rejected(any2uvl_bin, path):
+    r = subprocess.run([any2uvl_bin, path], capture_output=True, text=True)
+    assert r.returncode != 0
+    assert "duplicate feature name" in r.stderr
 
 
 def test_sxfm_mixing_a_group_with_other_children_is_rejected(any2uvl_bin, tmp_path):

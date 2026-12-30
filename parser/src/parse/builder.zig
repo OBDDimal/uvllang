@@ -22,6 +22,16 @@ pub const AttributeEntry = struct {
     value: []const u8,
 };
 
+/// One item between a feature's braces, as written. Only the JSON model uses
+/// these: CNF and SMT-LIB go by `attributes`.
+pub const SourceAttribute = union(enum) {
+    /// `key`, `key value` or `key [vector]`.
+    value: struct { key: []const u8, value: ?[]const u8 },
+    /// `constraint c` or `constraints [c, d]`: a run of
+    /// `Builder.feature_local_constraints`.
+    constraints: struct { first: usize, count: usize, is_list: bool },
+};
+
 /// A parsed `[min..max]` / `[min..*]` / `[n]` cardinality literal.
 /// `max = null` means unbounded (`*`).
 pub const CardinalityRange = struct { min: u32, max: ?u32 };
@@ -87,6 +97,7 @@ pub const HInfo = struct {
     /// The type keyword as written (`String`, `Boolean`, `Integer`, `Real`).
     feature_type: ?[]const u8 = null,
     attributes: std.ArrayList(AttributeEntry) = .empty,
+    written: std.ArrayList(SourceAttribute) = .empty,
     /// `{abstract}` or `{abstract true}`, kept apart from `attributes`.
     is_abstract: bool = false,
 };

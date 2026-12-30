@@ -6,7 +6,7 @@
 //! given model warns about and produces.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const diag = @import("diag");
 const Allocator = std.mem.Allocator;
 const parser = @import("parser");
 const cnf = @import("cnf");
@@ -14,13 +14,8 @@ const constraint = @import("constraint");
 const conversion = @import("conversion");
 const builder_mod = @import("builder");
 
-/// `std.debug.print`, except a no-op on wasm. The Pyodide build has no
-/// working stderr writer, and printing hits `unreachable` once its buffer
-/// is flushed.
-pub fn dbgPrint(comptime fmt: []const u8, args: anytype) void {
-    if (comptime builtin.target.cpu.arch.isWasm()) return;
-    std.debug.print(fmt, args);
-}
+/// Informational output on stderr, see `diag.print`.
+pub const dbgPrint = diag.print;
 
 pub const ConstraintCounts = struct {
     attribute_ref_constraints: usize = 0,
@@ -84,7 +79,7 @@ pub const BuildResult = struct {
 /// constraint requires (see README.md#non-boolean-constructs).
 fn printSkippedConstraint(line: u32, text: []const u8, level: []const u8) void {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    dbgPrint("Info: Skipping line {d}: '{s}' (LL: {s})\n", .{ line, trimmed, level });
+    diag.warn(.dropped_constraint, .{ .line = line }, "Info: ", "Skipping line {d}: '{s}' (" ++ diag.names.level ++ ": {s})", .{ line, trimmed, level });
 }
 
 /// Assigns ids, then emits the root unit clause, the hierarchy's clauses,
@@ -157,7 +152,7 @@ pub fn buildClauses(alloc: Allocator, result: *const parser.ParseResult, do_conv
         if (node) |n| {
             const node_clauses = constraint.generateClauses(alloc, &ids, n) catch |err| switch (err) {
                 error.UnknownFeature => {
-                    dbgPrint("Warning: could not convert constraint at line {d}: unknown feature reference\n", .{info.text_line});
+                    diag.warn(.dropped_constraint, .{ .line = info.text_line }, "Warning: ", "could not convert constraint at line {d}: unknown feature reference", .{info.text_line});
                     continue;
                 },
                 else => return err,
@@ -182,18 +177,18 @@ pub fn printNonBooleanWarnings(b: *const builder_mod.Builder, counts: Constraint
         if (do_conversion) {
             dbgPrint("Info: {d} group(s) use a cardinality range ([i..j]); converted to enumerated Boolean clauses\n", .{b.cardinality_group_count});
         } else {
-            dbgPrint("Warning: {d} group(s) use a cardinality range ([i..j]); the bound is not enforced in the CNF (pass --conversion --risky to encode it)\n", .{b.cardinality_group_count});
+            diag.warn(.dropped_cardinality, .{}, "Warning: ", "{d} group(s) use a cardinality range ([i..j]); the bound is not enforced in the CNF (pass " ++ diag.names.conversion_risky ++ " to encode it)", .{b.cardinality_group_count});
         }
     }
     if (b.constraint_attribute_count > 0) {
         if (do_conversion) {
             dbgPrint("Info: {d} feature-local `constraint`/`constraints` attribute(s) converted into ordinary constraints\n", .{b.constraint_attribute_count});
         } else {
-            dbgPrint("Warning: {d} feature-local `constraint`/`constraints` attribute(s) were dropped, not converted (pass --conversion to extract them)\n", .{b.constraint_attribute_count});
+            diag.warn(.dropped_constraint, .{}, "Warning: ", "{d} feature-local `constraint`/`constraints` attribute(s) were dropped, not converted (pass " ++ diag.names.conversion ++ " to extract them)", .{b.constraint_attribute_count});
         }
     }
     if (b.cardinality_feature_count > 0) {
-        dbgPrint("Warning: {d} feature(s) use a clone cardinality range ([i..j]); clone instances are not encoded (pass --conversion --risky) -- see README.md#feature-cardinality\n", .{b.cardinality_feature_count});
+        diag.warn(.dropped_cardinality, .{}, "Warning: ", "{d} feature(s) use a clone cardinality range ([i..j]); clone instances are not encoded (pass " ++ diag.names.conversion_risky ++ ")" ++ diag.names.cardinality_docs, .{b.cardinality_feature_count});
     }
     const skipped_constraints = counts.attribute_ref_constraints + counts.comparison_constraints;
     if (skipped_constraints > 0) {

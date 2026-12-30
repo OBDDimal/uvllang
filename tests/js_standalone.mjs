@@ -7,7 +7,13 @@ import { pathToFileURL } from "url";
 
 const [, , jsDir, uvlPath, xmlPath] = process.argv;
 const { UvlParser, sniffFormat } = await import(pathToFileURL(path.join(jsDir, "uvlparser.mjs")));
-const uvl = await UvlParser.load(path.join(jsDir, "uvlparser.wasm"));
+const parser = (await UvlParser.load(path.join(jsDir, "uvlparser.wasm"))).value;
+// The methods return results; this script wants the values and fails on errors.
+const uvl = new Proxy({}, { get: (_, method) => (...args) => {
+  const r = parser[method](...args);
+  if (!r.ok) throw new Error(r.error.message);
+  return r.value;
+} });
 
 const src = fs.readFileSync(uvlPath, "utf8");
 const { dimacs, nonBoolean } = uvl.sourceToCnf(src);
@@ -21,7 +27,7 @@ const viaXml = uvl.anyToUvl(toXml);
 const viaSxfm = uvl.anyToUvl(toSxfm);
 
 let error = null;
-try { uvl.sourceToCnf("features\n  Root\n   !!!"); } catch (e) { error = e.message; }
+error = parser.sourceToCnf("features\n  Root\n   !!!").error?.message;
 
 // Heap growth: repeated large allocations must not detach the wrapper's views.
 for (let i = 0; i < 20; i++) uvl.dimacsToUvl(dimacs);
